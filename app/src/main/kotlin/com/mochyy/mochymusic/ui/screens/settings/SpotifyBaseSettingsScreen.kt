@@ -91,20 +91,6 @@ fun SpotifyBaseSettingsScreen(navController: NavController) {
         engine.handleAuthorizationResult(result.resultCode, result.data, hostActivity = activity)
     }
 
-    fun authorizeAndConnect(forceDialog: Boolean = false) {
-        engine.setClientId(clientIdInput)
-        engine.setRedirectUri(redirectUriInput)
-        val act = activity
-        if (act == null) {
-            engine.connect(showAuthView = true)
-            return
-        }
-        val intent = engine.createAuthorizationIntent(act, forceDialog = forceDialog)
-        if (intent != null) {
-            authLauncher.launch(intent)
-        }
-    }
-
     val enabled by engine.enabled.collectAsState()
     val connectionState by engine.connectionState.collectAsState()
     val snapshot by engine.snapshot.collectAsState()
@@ -123,6 +109,20 @@ fun SpotifyBaseSettingsScreen(navController: NavController) {
 
     var clientIdInput by remember(savedClientId) { mutableStateOf(savedClientId) }
     var redirectUriInput by remember(savedRedirectUri) { mutableStateOf(savedRedirectUri) }
+
+    fun authorizeAndConnect(forceDialog: Boolean = false) {
+        engine.setClientId(clientIdInput)
+        engine.setRedirectUri(redirectUriInput)
+        val act = activity
+        if (act == null) {
+            engine.connect(showAuthView = true)
+            return
+        }
+        val intent = engine.createAuthorizationIntent(act, forceDialog = forceDialog)
+        if (intent != null) {
+            authLauncher.launch(intent)
+        }
+    }
 
     fun copyText(label: String, value: String) {
         val clipboard = context.getSystemService(ClipboardManager::class.java)
