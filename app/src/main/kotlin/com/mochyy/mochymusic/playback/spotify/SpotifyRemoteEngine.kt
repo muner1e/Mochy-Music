@@ -750,7 +750,7 @@ class SpotifyRemoteEngine @Inject constructor(
         if (shouldPause) {
             pauseViaWebApiAsync()
         }
-        val runPauseNow = {
+        val runPauseNow: () -> Unit = {
             if (remote != null && remote.isConnected) {
                 runCatching { remote.playerApi.pause() }
                 // Wait briefly so the pause binder call is delivered to Spotify before disconnecting
