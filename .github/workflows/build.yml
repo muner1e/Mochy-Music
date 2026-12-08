@@ -39,7 +39,8 @@ jobs:
       - name: Set Up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          cache-disabled: true
+          cache-disabled: false
+          cache-read-only: false
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
@@ -73,6 +74,7 @@ jobs:
 
       - name: Build arm64 FOSS APK
         env:
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -Dorg.gradle.daemon=false -Dorg.gradle.workers.max=4"
           SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
           SPOTIFY_REDIRECT_URI: ${{ secrets.SPOTIFY_REDIRECT_URI }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
@@ -87,9 +89,9 @@ jobs:
           ONEDRIVE_CLIENT_ID: ${{ secrets.ONEDRIVE_CLIENT_ID }}
         run: |
           if [ "$BUILD_TYPE" = "debug" ]; then
-            ./gradlew assembleArm64FossDebug --no-configuration-cache --console=plain --warning-mode summary
+            ./gradlew assembleArm64FossDebug --build-cache --parallel --no-configuration-cache --console=plain --warning-mode summary
           else
-            ./gradlew assembleArm64FossRelease --no-configuration-cache --console=plain --warning-mode summary
+            ./gradlew assembleArm64FossRelease --build-cache --parallel --no-configuration-cache --console=plain --warning-mode summary
           fi
 
       - name: Publish Spotify setup summary

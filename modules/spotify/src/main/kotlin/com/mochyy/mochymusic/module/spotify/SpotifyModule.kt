@@ -5,9 +5,15 @@ import com.mochyy.mochymusic.module.CatalogTrack
 import com.mochyy.mochymusic.module.HttpRequest
 import com.mochyy.mochymusic.module.HttpResponse
 import com.mochyy.mochymusic.module.IntegrationAlbum
+import com.mochyy.mochymusic.module.IntegrationArtist
 import com.mochyy.mochymusic.module.IntegrationCapability
+import com.mochyy.mochymusic.module.IntegrationCategory
+import com.mochyy.mochymusic.module.IntegrationHistoryEntry
 import com.mochyy.mochymusic.module.IntegrationPlaylist
 import com.mochyy.mochymusic.module.IntegrationProfile
+import com.mochyy.mochymusic.module.IntegrationSearchResult
+import com.mochyy.mochymusic.module.IntegrationShelf
+import com.mochyy.mochymusic.module.IntegrationTopStats
 import com.mochyy.mochymusic.module.IntegrationTrack
 import com.mochyy.mochymusic.module.ModuleFeature
 import com.mochyy.mochymusic.module.ModuleHost
@@ -47,24 +53,31 @@ class SpotifyModule : ServiceIntegrationModule, ModuleIdentity {
     override val info = ModuleInfo(
         id = Id,
         name = "Spotify",
-        version = "3.0",
-        description = "Bring your Spotify playlists, liked songs and albums in, copy Spotify links, and use Spotify canvas",
+        version = "4.0",
+        description = "Spotify Home, Search, Radio/Algorithm, Library Sync, Canvas, and Spotify Premium Playback",
     )
 
     override val adds: Set<ModuleFeature> = setOf(ModuleFeature.Integration)
 
     override val category: String = "integrations"
 
-    override val flairs: List<String> = listOf("Import", "Canvas")
+    override val flairs: List<String> = listOf("Home", "Search", "Radio", "Sync", "Canvas")
 
-    // playlists and albums come in, links go out; nothing streams from here or is written back
     override val integrationCapabilities: Set<IntegrationCapability> = setOf(
         IntegrationCapability.Playlists,
         IntegrationCapability.Albums,
         IntegrationCapability.LikedSongs,
+        IntegrationCapability.History,
         IntegrationCapability.LinkCopy,
         IntegrationCapability.LinkResolve,
         IntegrationCapability.Canvas,
+        IntegrationCapability.Search,
+        IntegrationCapability.Recommendations,
+        IntegrationCapability.TopStats,
+        IntegrationCapability.MadeForYou,
+        IntegrationCapability.Radio,
+        IntegrationCapability.WriteLibrary,
+        IntegrationCapability.WritePlaylists,
     )
 
     override val signIn = SignInSpec(
@@ -140,6 +153,24 @@ class SpotifyModule : ServiceIntegrationModule, ModuleIdentity {
     private var tokenVerified: Boolean
         get() = host.storage.get(KeyVerified) == "1"
         set(value) = host.storage.set(KeyVerified, if (value) "1" else null)
+
+    /** Injects the official Spotify OAuth access token obtained from Spotify Auth SDK so one login powers everything. */
+    fun setOfficialOAuthToken(token: String, expiresInSec: Int = 3600) {
+        val cleaned = token.trim()
+        if (cleaned.length < 20) return
+        accessToken = cleaned
+        anonymousTokens.remove(cleaned)
+        host.storage.set(KeyOAuthExpiryMs, (System.currentTimeMillis() + expiresInSec.coerceAtLeast(300) * 1000L).toString())
+        host.storage.set(KeyExpired, null)
+        if (host.storage.get(KeyAccountLabel).isNullOrBlank()) {
+            host.storage.set(KeyAccountLabel, "Spotify Premium")
+        }
+        tokenVerified = true
+        missCache.clear()
+    }
+
+    /** Returns the currently stored bearer token if present (used by SpotifyRemoteEngine for direct API lookups). */
+    fun activeBearerToken(): String? = ensureToken()
 
     override fun accountState(): AccountState = when {
         accessToken == null && spDc == null -> AccountState.SignedOut
@@ -301,23 +332,39 @@ class SpotifyModule : ServiceIntegrationModule, ModuleIdentity {
                 (elem as? JsonObject)?.toCatalogTrack()?.let { candidates += it }
             }
         }
-        // 2. Title + lead artist search
+        // 2. Title + lead artist search (clean YouTube-style suffixes first)
         if (candidates.isEmpty()) {
             val leadArtist = query.artists.firstOrNull().orEmpty()
-            val cleanTitle = query.title.replace(Regex("""\s*[\[(].*?[\])]"""), "").trim().ifBlank { query.title }
+                .replace(Regex("""\s*-\s*Topic$""", RegexOption.IGNORE_CASE), "")
+                .trim()
+            val cleanTitle = cleanTrackTitle(query.title)
             val q = "$cleanTitle $leadArtist".trim()
             val searchRes = webApiGetJson("$ApiBase/search?q=${enc(q)}&type=track&limit=10&market=$market")
             (searchRes?.path("tracks", "items") as? JsonArray).orEmpty().forEach { elem ->
                 (elem as? JsonObject)?.toCatalogTrack()?.let { candidates += it }
             }
+            if (candidates.isEmpty() && cleanTitle.isNotBlank()) {
+                val titleOnly = webApiGetJson("$ApiBase/search?q=${enc(cleanTitle)}&type=track&limit=8&market=$market")
+                (titleOnly?.path("tracks", "items") as? JsonArray).orEmpty().forEach { elem ->
+                    (elem as? JsonObject)?.toCatalogTrack()?.let { candidates += it }
+                }
+            }
         }
 
-        val best = candidates.maxByOrNull { TrackMatcher.score(query, it) }
-        val score = best?.let { TrackMatcher.score(query, it) } ?: 0f
-        if (best != null && (score >= 0.72f || (isrc != null && score >= 0.50f))) {
+        val cleanQuery = query.copy(title = cleanTrackTitle(query.title))
+        val best = candidates.maxByOrNull { TrackMatcher.score(cleanQuery, it) }
+        val score = best?.let { TrackMatcher.score(cleanQuery, it) } ?: 0f
+        if (best != null && (score >= 0.55f || (isrc != null && score >= 0.45f))) {
             if (matchCache.size > 512) matchCache.clear()
             matchCache[cacheKey] = best
             return best
+        }
+        // Final fallback: accept top Spotify search hit if the cleaned title words strongly overlap
+        val fallback = candidates.firstOrNull { titlesRoughlyMatch(cleanQuery.title, it.title) }
+        if (fallback != null) {
+            if (matchCache.size > 512) matchCache.clear()
+            matchCache[cacheKey] = fallback
+            return fallback
         }
         if (missCache.size > 512) missCache.clear()
         missCache[cacheKey] = System.currentTimeMillis()
@@ -372,6 +419,443 @@ class SpotifyModule : ServiceIntegrationModule, ModuleIdentity {
 
     /** exposes sp_dc cookie so host Canvas/importer can keep sessions unified */
     fun currentSpDcCookie(): String? = spDc
+
+    // ---- Search, Home, Algorithm, Top Stats, History & Two-Way Writes --------------------------
+
+    override suspend fun search(query: String, limit: Int): IntegrationSearchResult {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return IntegrationSearchResult()
+        ensureToken() ?: return IntegrationSearchResult()
+        val market = candidateMarkets().firstOrNull() ?: "US"
+        val lim = limit.coerceIn(1, 25)
+        val obj = webApiGetJson(
+            "$ApiBase/search?q=${enc(trimmed)}&type=track,album,artist,playlist&limit=$lim&market=$market"
+        ) ?: return IntegrationSearchResult()
+
+        val tracks = (obj.path("tracks", "items") as? JsonArray).orEmpty()
+            .mapNotNull { (it as? JsonObject)?.let(::parseWebApiTrack) }
+
+        val albums = (obj.path("albums", "items") as? JsonArray).orEmpty()
+            .mapNotNull { elem ->
+                val a = elem as? JsonObject ?: return@mapNotNull null
+                val id = a.str("id") ?: return@mapNotNull null
+                val name = a.str("name") ?: return@mapNotNull null
+                val artist = (a["artists"] as? JsonArray).orEmpty()
+                    .mapNotNull { (it as? JsonObject)?.str("name") }
+                    .joinToString(", ")
+                IntegrationAlbum(
+                    id = id,
+                    name = name,
+                    artist = artist,
+                    trackCount = a.num("total_tracks")?.toInt(),
+                    releaseYear = a.str("release_date")?.take(4),
+                    artworkUrl = largestImage(a["images"] as? JsonArray),
+                    shareUrl = a.obj("external_urls")?.str("spotify") ?: shareUrlFor("album", id),
+                )
+            }
+
+        val artists = (obj.path("artists", "items") as? JsonArray).orEmpty()
+            .mapNotNull { elem ->
+                val a = elem as? JsonObject ?: return@mapNotNull null
+                val id = a.str("id") ?: return@mapNotNull null
+                val name = a.str("name") ?: return@mapNotNull null
+                val genres = (a["genres"] as? JsonArray).orEmpty()
+                    .mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                IntegrationArtist(
+                    id = id,
+                    name = name,
+                    genres = genres,
+                    followers = a.obj("followers")?.num("total"),
+                    artworkUrl = largestImage(a["images"] as? JsonArray),
+                    shareUrl = a.obj("external_urls")?.str("spotify") ?: "https://open.spotify.com/artist/$id",
+                )
+            }
+
+        val playlists = (obj.path("playlists", "items") as? JsonArray).orEmpty()
+            .mapNotNull { elem ->
+                val p = elem as? JsonObject ?: return@mapNotNull null
+                val id = p.str("id") ?: return@mapNotNull null
+                val name = p.str("name") ?: return@mapNotNull null
+                val owner = p.obj("owner")
+                IntegrationPlaylist(
+                    id = id,
+                    name = name,
+                    description = p.str("description")?.takeIf { it.isNotBlank() },
+                    trackCount = (p.obj("tracks") ?: p.obj("items"))?.num("total")?.toInt(),
+                    ownerName = owner?.str("display_name") ?: owner?.str("id"),
+                    ownerUrl = owner?.obj("external_urls")?.str("spotify"),
+                    artworkUrl = largestImage(p["images"] as? JsonArray),
+                    shareUrl = p.obj("external_urls")?.str("spotify") ?: shareUrlFor("playlist", id),
+                )
+            }
+
+        return IntegrationSearchResult(tracks = tracks, albums = albums, artists = artists, playlists = playlists)
+    }
+
+    override suspend fun listeningHistory(limit: Int): List<IntegrationHistoryEntry> {
+        ensureToken() ?: return emptyList()
+        val lim = limit.coerceIn(1, 50)
+        val page = webApiGetJson("$ApiBase/me/player/recently-played?limit=$lim") ?: return emptyList()
+        return (page["items"] as? JsonArray).orEmpty().mapNotNull { elem ->
+            val item = elem as? JsonObject ?: return@mapNotNull null
+            val trackObj = item.obj("track") ?: return@mapNotNull null
+            val playedAt = parseIsoMs(item.str("played_at"))
+            val track = parseWebApiTrack(trackObj)?.copy(playedAtMs = playedAt) ?: return@mapNotNull null
+            val ctx = item.obj("context")
+            IntegrationHistoryEntry(
+                track = track,
+                playedAtMs = playedAt,
+                contextName = ctx?.str("type"),
+                contextUrl = ctx?.obj("external_urls")?.str("spotify"),
+            )
+        }
+    }
+
+    override suspend fun topStats(timeRange: String, limit: Int): IntegrationTopStats {
+        ensureToken() ?: return IntegrationTopStats(timeRange)
+        val range = when (timeRange) {
+            "short_term", "medium_term", "long_term" -> timeRange
+            else -> "short_term"
+        }
+        val lim = limit.coerceIn(1, 50)
+        val tracksPage = webApiGetJson("$ApiBase/me/top/tracks?time_range=$range&limit=$lim")
+        val topTracks = (tracksPage?.get("items") as? JsonArray).orEmpty()
+            .mapNotNull { (it as? JsonObject)?.let(::parseWebApiTrack) }
+
+        val artistsPage = webApiGetJson("$ApiBase/me/top/artists?time_range=$range&limit=$lim")
+        val topArtists = (artistsPage?.get("items") as? JsonArray).orEmpty()
+            .mapNotNull { elem ->
+                val a = elem as? JsonObject ?: return@mapNotNull null
+                val id = a.str("id") ?: return@mapNotNull null
+                val name = a.str("name") ?: return@mapNotNull null
+                val genres = (a["genres"] as? JsonArray).orEmpty()
+                    .mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                IntegrationArtist(
+                    id = id,
+                    name = name,
+                    genres = genres,
+                    followers = a.obj("followers")?.num("total"),
+                    artworkUrl = largestImage(a["images"] as? JsonArray),
+                    shareUrl = a.obj("external_urls")?.str("spotify") ?: "https://open.spotify.com/artist/$id",
+                )
+            }
+
+        return IntegrationTopStats(timeRange = range, topTracks = topTracks, topArtists = topArtists)
+    }
+
+    override suspend fun personalizedShelves(): List<IntegrationShelf> {
+        ensureToken() ?: return emptyList()
+        val shelves = mutableListOf<IntegrationShelf>()
+
+        val recent = listeningHistory(limit = 20).map { it.track }
+            .distinctBy { it.id ?: "${it.title}|${it.artist}" }
+        if (recent.isNotEmpty()) {
+            shelves += IntegrationShelf(
+                id = "spotify_recent",
+                title = "Escuchado recientemente",
+                subtitle = "Spotify",
+                kind = "tracks",
+                tracks = recent,
+            )
+        }
+
+        val topShort = topStats("short_term", 20).topTracks
+        if (topShort.isNotEmpty()) {
+            shelves += IntegrationShelf(
+                id = "spotify_top_short",
+                title = "Tus favoritas del momento",
+                subtitle = "Spotify",
+                kind = "tracks",
+                tracks = topShort,
+            )
+        }
+
+        val userPlaylists = playlists(limit = 16).filterNot { it.isLiked || it.isLibrary }
+        if (userPlaylists.isNotEmpty()) {
+            shelves += IntegrationShelf(
+                id = "spotify_playlists",
+                title = "Tus playlists de Spotify",
+                subtitle = "Spotify",
+                kind = "playlists",
+                playlists = userPlaylists,
+            )
+        }
+
+        val albums = savedAlbums(limit = 16)
+        if (albums.isNotEmpty()) {
+            shelves += IntegrationShelf(
+                id = "spotify_saved_albums",
+                title = "Álbumes en tu biblioteca",
+                subtitle = "Spotify",
+                kind = "albums",
+                albums = albums,
+            )
+        }
+
+        val market = candidateMarkets().firstOrNull() ?: "US"
+        val newReleases = webApiGetJson("$ApiBase/browse/new-releases?limit=15&country=$market")
+        val releaseAlbums = (newReleases?.path("albums", "items") as? JsonArray).orEmpty()
+            .mapNotNull { elem ->
+                val a = elem as? JsonObject ?: return@mapNotNull null
+                val id = a.str("id") ?: return@mapNotNull null
+                val name = a.str("name") ?: return@mapNotNull null
+                val artist = (a["artists"] as? JsonArray).orEmpty()
+                    .mapNotNull { (it as? JsonObject)?.str("name") }
+                    .joinToString(", ")
+                IntegrationAlbum(
+                    id = id,
+                    name = name,
+                    artist = artist,
+                    trackCount = a.num("total_tracks")?.toInt(),
+                    releaseYear = a.str("release_date")?.take(4),
+                    artworkUrl = largestImage(a["images"] as? JsonArray),
+                    shareUrl = a.obj("external_urls")?.str("spotify") ?: shareUrlFor("album", id),
+                )
+            }
+        if (releaseAlbums.isNotEmpty()) {
+            shelves += IntegrationShelf(
+                id = "spotify_new_releases",
+                title = "Nuevos lanzamientos",
+                subtitle = "Spotify",
+                kind = "albums",
+                albums = releaseAlbums,
+            )
+        }
+
+        return shelves
+    }
+
+    override suspend fun categories(): List<IntegrationCategory> {
+        ensureToken() ?: return DefaultSpotifyCategories
+        val market = candidateMarkets().firstOrNull() ?: "US"
+        val page = webApiGetJson("$ApiBase/browse/categories?limit=24&country=$market")
+        val parsed = (page?.path("categories", "items") as? JsonArray).orEmpty()
+            .mapNotNull { elem ->
+                val c = elem as? JsonObject ?: return@mapNotNull null
+                val id = c.str("id") ?: return@mapNotNull null
+                val name = c.str("name") ?: return@mapNotNull null
+                IntegrationCategory(
+                    id = id,
+                    title = name,
+                    artworkUrl = largestImage(c["icons"] as? JsonArray),
+                    query = name,
+                )
+            }
+        return parsed.ifEmpty { DefaultSpotifyCategories }
+    }
+
+    override suspend fun recommendations(
+        seedTracks: List<String>,
+        seedArtists: List<String>,
+        limit: Int,
+    ): List<IntegrationTrack> {
+        ensureToken() ?: return emptyList()
+        val lim = limit.coerceIn(5, 40)
+        val market = candidateMarkets().firstOrNull() ?: "US"
+        val cleanTrackSeeds = seedTracks.mapNotNull { extractTrackId(it) }.distinct().take(3)
+        val cleanArtistSeeds = seedArtists.mapNotNull { extractArtistId(it) }.distinct().take(3)
+
+        // 1. Try official /v1/recommendations first when available
+        if (cleanTrackSeeds.isNotEmpty() || cleanArtistSeeds.isNotEmpty()) {
+            val params = buildList {
+                add("limit=$lim")
+                add("market=$market")
+                if (cleanTrackSeeds.isNotEmpty()) add("seed_tracks=${cleanTrackSeeds.joinToString(",")}")
+                if (cleanArtistSeeds.isNotEmpty()) add("seed_artists=${cleanArtistSeeds.joinToString(",")}")
+            }.joinToString("&")
+            val recPage = webApiGetJson("$ApiBase/recommendations?$params")
+            val recTracks = (recPage?.get("tracks") as? JsonArray).orEmpty()
+                .mapNotNull { (it as? JsonObject)?.let(::parseWebApiTrack) }
+                .filterNot { it.id in cleanTrackSeeds }
+            if (recTracks.size >= 4) return recTracks.take(lim)
+        }
+
+        // 2. Resilient Spotify algorithm fallback (works on all Spotify Developer apps even when /v1/recommendations is restricted)
+        val collected = LinkedHashMap<String, IntegrationTrack>()
+        fun addTrack(t: IntegrationTrack) {
+            val id = t.id ?: return
+            if (id !in cleanTrackSeeds && !collected.containsKey(id)) {
+                collected[id] = t
+            }
+        }
+
+        val resolvedArtistIds = LinkedHashSet<String>(cleanArtistSeeds)
+        val resolvedArtistNames = LinkedHashSet<String>()
+
+        // Resolve seed tracks to get their artists
+        for (trackId in cleanTrackSeeds.take(2)) {
+            val trackObj = webApiGetJson("$ApiBase/tracks/$trackId?market=$market") ?: continue
+            (trackObj["artists"] as? JsonArray).orEmpty().forEach { elem ->
+                val a = elem as? JsonObject ?: return@forEach
+                a.str("id")?.let { resolvedArtistIds += it }
+                a.str("name")?.let { resolvedArtistNames += it }
+            }
+        }
+
+        // Fetch top tracks for seed artists
+        val discoveredGenres = LinkedHashSet<String>()
+        for (artistId in resolvedArtistIds.take(3)) {
+            val topPage = webApiGetJson("$ApiBase/artists/$artistId/top-tracks?market=$market")
+            (topPage?.get("tracks") as? JsonArray).orEmpty()
+                .mapNotNull { (it as? JsonObject)?.let(::parseWebApiTrack) }
+                .forEach(::addTrack)
+
+            val artistObj = webApiGetJson("$ApiBase/artists/$artistId")
+            artistObj?.str("name")?.let { resolvedArtistNames += it }
+            (artistObj?.get("genres") as? JsonArray).orEmpty()
+                .mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                .take(2)
+                .forEach { discoveredGenres += it }
+        }
+
+        // Discover related tracks by genre or artist search
+        for (genre in discoveredGenres.take(2)) {
+            if (collected.size >= lim) break
+            val res = webApiGetJson("$ApiBase/search?q=${enc("genre:\"$genre\"")}&type=track&limit=12&market=$market")
+            (res?.path("tracks", "items") as? JsonArray).orEmpty()
+                .mapNotNull { (it as? JsonObject)?.let(::parseWebApiTrack) }
+                .shuffled()
+                .forEach(::addTrack)
+        }
+
+        if (collected.size < lim) {
+            for (artistName in resolvedArtistNames.take(2)) {
+                if (collected.size >= lim) break
+                val res = webApiGetJson("$ApiBase/search?q=${enc(artistName)}&type=track&limit=12&market=$market")
+                (res?.path("tracks", "items") as? JsonArray).orEmpty()
+                    .mapNotNull { (it as? JsonObject)?.let(::parseWebApiTrack) }
+                    .forEach(::addTrack)
+            }
+        }
+
+        // Fill remaining slots from user's own Spotify top tracks & recently played
+        if (collected.size < lim) {
+            topStats("short_term", 20).topTracks.shuffled().forEach(::addTrack)
+        }
+        if (collected.size < lim) {
+            listeningHistory(20).map { it.track }.shuffled().forEach(::addTrack)
+        }
+
+        return collected.values.take(lim)
+    }
+
+    override suspend fun setTrackLiked(trackId: String, liked: Boolean): Boolean {
+        val id = extractTrackId(trackId) ?: return false
+        val res = webApiWrite(
+            url = "$ApiBase/me/tracks?ids=${enc(id)}",
+            method = if (liked) "PUT" else "DELETE",
+        )
+        return res?.ok == true
+    }
+
+    override suspend fun createServicePlaylist(name: String, description: String?): IntegrationPlaylist? {
+        ensureToken() ?: return null
+        val me = webApiGetJson("$ApiBase/me") ?: return null
+        val userId = me.str("id") ?: return null
+        val body = buildJsonObject {
+            put("name", name)
+            if (!description.isNullOrBlank()) put("description", description)
+            put("public", false)
+        }.toString().toByteArray()
+        val res = webApiWrite("$ApiBase/users/${enc(userId)}/playlists", "POST", body) ?: return null
+        if (!res.ok) return null
+        val p = parseObj(res.text) ?: return null
+        val id = p.str("id") ?: return null
+        return IntegrationPlaylist(
+            id = id,
+            name = p.str("name") ?: name,
+            description = p.str("description"),
+            trackCount = 0,
+            ownerName = me.str("display_name") ?: userId,
+            shareUrl = p.obj("external_urls")?.str("spotify") ?: shareUrlFor("playlist", id),
+            isEditable = true,
+        )
+    }
+
+    override suspend fun renameServicePlaylist(playlistId: String, newName: String): Boolean {
+        val body = buildJsonObject { put("name", newName) }.toString().toByteArray()
+        val res = webApiWrite("$ApiBase/playlists/${enc(playlistId)}", "PUT", body)
+        return res?.ok == true
+    }
+
+    override suspend fun addTracksToPlaylist(playlistId: String, trackIds: List<String>): Boolean {
+        val uris = trackIds.mapNotNull { extractTrackId(it) }.map { "spotify:track:$it" }.distinct()
+        if (uris.isEmpty()) return false
+        val body = buildJsonObject {
+            put("uris", JsonArray(uris.map(::JsonPrimitive)))
+        }.toString().toByteArray()
+        val res = webApiWrite("$ApiBase/playlists/${enc(playlistId)}/tracks", "POST", body)
+        return res?.ok == true
+    }
+
+    override suspend fun removeTracksFromPlaylist(playlistId: String, trackIds: List<String>): Boolean {
+        val uris = trackIds.mapNotNull { extractTrackId(it) }.map { "spotify:track:$it" }.distinct()
+        if (uris.isEmpty()) return false
+        val body = buildJsonObject {
+            put(
+                "tracks",
+                JsonArray(uris.map { uri -> buildJsonObject { put("uri", uri) } }),
+            )
+        }.toString().toByteArray()
+        val res = webApiWrite("$ApiBase/playlists/${enc(playlistId)}/tracks", "DELETE", body)
+        return res?.ok == true
+    }
+
+    private fun webApiWrite(url: String, method: String, body: ByteArray? = null): HttpResponse? {
+        val tok = ensureToken() ?: return null
+        return runCatching {
+            host.http(
+                HttpRequest(
+                    url = url,
+                    method = method,
+                    headers = mapOf(
+                        "Authorization" to "Bearer $tok",
+                        "Accept" to "application/json",
+                        "User-Agent" to DesktopUserAgent,
+                    ),
+                    body = body,
+                    contentType = if (body != null) "application/json" else null,
+                )
+            )
+        }.getOrNull()
+    }
+
+    private fun extractTrackId(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val trimmed = raw.trim()
+        if (trimmed.matches(Regex("""^[A-Za-z0-9]{22}$"""))) return trimmed
+        Regex("""(?:spotify:track:|svc:spotify:|open\.spotify\.com/(?:intl-[a-zA-Z-]+/)?track/)([A-Za-z0-9]{22})""", RegexOption.IGNORE_CASE)
+            .find(trimmed)?.groupValues?.get(1)?.let { return it }
+        return null
+    }
+
+    private fun extractArtistId(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val trimmed = raw.trim()
+        if (trimmed.matches(Regex("""^[A-Za-z0-9]{22}$"""))) return trimmed
+        Regex("""(?:spotify:artist:|open\.spotify\.com/(?:intl-[a-zA-Z-]+/)?artist/)([A-Za-z0-9]{22})""", RegexOption.IGNORE_CASE)
+            .find(trimmed)?.groupValues?.get(1)?.let { return it }
+        return null
+    }
+
+    private fun cleanTrackTitle(raw: String): String = raw
+        .replace(Regex("""\s*[\[(][^)\]]*(?:official|audio|video|lyric|lyrics|visualizer|hd|4k|remaster|mv|clip)[^)\]]*[\])]""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""\s*[\[(]\s*(?:feat\.?|ft\.?)\s+[^)\]]*[\])]""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""\s{2,}"""), " ")
+        .trim()
+        .ifBlank { raw.trim() }
+
+    private fun titlesRoughlyMatch(a: String, b: String): Boolean {
+        val normA = cleanTrackTitle(a).lowercase().replace(Regex("[^a-z0-9\\u00c0-\\u024f]+"), " ").trim()
+        val normB = cleanTrackTitle(b).lowercase().replace(Regex("[^a-z0-9\\u00c0-\\u024f]+"), " ").trim()
+        if (normA.isBlank() || normB.isBlank()) return false
+        if (normA == normB || normA in normB || normB in normA) return true
+        val wordsA = normA.split(' ').filter { it.length >= 2 }.toSet()
+        val wordsB = normB.split(' ').filter { it.length >= 2 }.toSet()
+        if (wordsA.isEmpty() || wordsB.isEmpty()) return false
+        val overlap = wordsA.intersect(wordsB).size
+        return overlap.toFloat() / minOf(wordsA.size, wordsB.size) >= 0.6f
+    }
 
     // ---- playlists -----------------------------------------------------------------------------
 
@@ -1448,6 +1932,7 @@ class SpotifyModule : ServiceIntegrationModule, ModuleIdentity {
         )
 
         private const val KeyAccessToken = "access_token"
+        private const val KeyOAuthExpiryMs = "oauth_expiry_ms"
         private const val KeySpDc = "sp_dc"
         private const val KeyClientToken = "client_token"
         private const val KeyClientId = "client_id"
@@ -1466,10 +1951,21 @@ class SpotifyModule : ServiceIntegrationModule, ModuleIdentity {
         private const val KeyQueries = "queries_json"
 
         private val AllStorageKeys = listOf(
-            KeyAccessToken, KeySpDc, KeyClientToken, KeyClientId, KeyClientVersion,
+            KeyAccessToken, KeyOAuthExpiryMs, KeySpDc, KeyClientToken, KeyClientId, KeyClientVersion,
             KeyAppPlatform, KeyAppVersion, KeyVerified, KeyExpired, KeyAccountLabel,
             KeyProfileName, KeyProfileHandle, KeyProfileAvatar, KeyProfileRegion,
             KeyProfilePlan, KeyProfileUrl, KeyQueries,
+        )
+
+        private val DefaultSpotifyCategories = listOf(
+            IntegrationCategory("pop", "Pop", colorHex = 0xFF148A08, query = "pop"),
+            IntegrationCategory("latin", "Latina", colorHex = 0xFFE13300, query = "latin"),
+            IntegrationCategory("hiphop", "Hip-Hop", colorHex = 0xFFBC5900, query = "hip hop"),
+            IntegrationCategory("rock", "Rock", colorHex = 0xFFE91429, query = "rock"),
+            IntegrationCategory("electronic", "Electrónica", colorHex = 0xFF006450, query = "electronic"),
+            IntegrationCategory("indie", "Indie", colorHex = 0xFF608108, query = "indie"),
+            IntegrationCategory("chill", "Chill", colorHex = 0xFF477D95, query = "chill"),
+            IntegrationCategory("workout", "Entrenamiento", colorHex = 0xFF777777, query = "workout"),
         )
 
     }

@@ -69,18 +69,22 @@ object QueueRecommendations {
     private suspend fun fromService(context: Context, serviceId: String, seed: MediaMetadata?): List<MediaItem> = withContext(Dispatchers.IO) {
         val module = ServiceIntegrationBackend.module(serviceId) ?: return@withContext emptyList()
         val song = seed ?: return@withContext emptyList()
-        val link = runCatching {
+        val directSpotifyId = if (serviceId == ServiceIds.SPOTIFY) {
+            Regex("""(?:svc:spotify:|spotify:track:)([A-Za-z0-9]{22})""").find(song.id)?.groupValues?.get(1)
+        } else null
+        val seedId = directSpotifyId ?: runCatching {
             module.matchTrackLink(
                 title = song.title,
                 artists = song.artists.map { it.name },
                 album = song.album?.title,
                 durationMs = song.duration.takeIf { it > 0 }?.times(1000L),
             )
-        }.getOrNull()
-        val seedId = link?.let(com.mochyy.mochymusic.backend.ServiceLinkResolver::trackIdOf)
+        }.getOrNull()?.let(com.mochyy.mochymusic.backend.ServiceLinkResolver::trackIdOf)
         val tracks = runCatching { module.recommendations(seedTracks = listOfNotNull(seedId), limit = ServiceBatch) }.getOrDefault(emptyList())
         if (tracks.isEmpty()) return@withContext emptyList()
-        val matcher = if (CatalogBackend.isAvailable.value) TrackMatcher(ImportMatches.get(context), importSourceOf(serviceId)) else null
+        val matcher = if (serviceId != ServiceIds.SPOTIFY && CatalogBackend.isAvailable.value) {
+            TrackMatcher(ImportMatches.get(context), importSourceOf(serviceId))
+        } else null
         val gate = Semaphore(4)
         coroutineScope {
             tracks.map { track ->

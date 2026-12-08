@@ -22,6 +22,7 @@ import com.mochyy.mochymusic.constants.AccountNameKey
 import com.mochyy.mochymusic.modules.graph.Slot
 import com.mochyy.mochymusic.modules.graph.SlotCandidates
 import com.mochyy.mochymusic.scrobble.ScrobbleSite
+import com.mochyy.mochymusic.ui.screens.settings.SpotifyBaseSettingsRoute
 import com.mochyy.mochymusic.ui.screens.settings.appmanager.appManagerRoute
 import com.mochyy.mochymusic.ui.component.SubSettingsScaffold
 import com.mochyy.mochymusic.ui.screens.settings.importsync.YouTubeSyncRoute
@@ -34,6 +35,7 @@ import com.mochyy.mochymusic.viewmodels.ModulesViewModel
 const val IntegrationsRoute = "integrations_settings"
 
 // brand tile colours so round logos read as crisp tiles
+private val SpotifyGreen = Color(0xFF1DB954)
 private val YouTubeMusicRed = Color(0xFFFF0000)
 // the music accounts row has no one brand, so its node mark sits on the graph's account red
 private val MusicAccountsTile = Color(0xFFB5523B)
@@ -60,7 +62,14 @@ fun IntegrationsScreen(navController: NavController, modules: ModulesViewModel =
         onBack = { navController.navigateUp() },
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (hasCatalog) {
+            IntegrationRow(
+                name = "Spotify Premium",
+                description = "Motor de audio, inicio, búsqueda, radio y sincronización",
+                icon = R.drawable.provider_spotify,
+                iconBackground = SpotifyGreen,
+                onClick = { navController.navigate(SpotifyBaseSettingsRoute) },
+            )
+            if (hasCatalog && ytSignedIn) {
                 IntegrationRow(
                     name = stringResource(R.string.module_youtube_name),
                     description = ytDesc,

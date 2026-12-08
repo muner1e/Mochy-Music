@@ -69,7 +69,18 @@ class AppGraphStore @Inject constructor(
     /** new modules join the slots they fit, quietly, with no undo step and no change to the template name */
     fun placeNew(installed: Map<Slot, Set<String>>) = synchronized(this) {
         val current = _graph.value ?: return@synchronized
-        val next = GraphCompiler.placeNew(current, installed)
+        var next = GraphCompiler.placeNew(current, installed)
+        if (!prefs.getBoolean(SpotifyFirstMigratedKey, false)) {
+            val spotifyId = com.mochyy.mochymusic.module.ServiceIds.SPOTIFY
+            val primarySlots = listOf(Slot.Home, Slot.Search, Slot.Queue, Slot.Share, Slot.Sync, Slot.Import, Slot.Accounts)
+            for (slot in primarySlots) {
+                if (spotifyId in installed[slot].orEmpty()) {
+                    val promoted = (listOf(spotifyId) + next.stack(slot)).distinct()
+                    next = next.withStack(slot, promoted)
+                }
+            }
+            prefs.edit { putBoolean(SpotifyFirstMigratedKey, true) }
+        }
         if (next != current) save(next)
     }
 
@@ -133,6 +144,7 @@ class AppGraphStore @Inject constructor(
         const val GraphKey = "app_graph"
         const val LayoutKey = "app_graph_layout"
         const val TemplatesKey = "app_graph_templates"
+        const val SpotifyFirstMigratedKey = "spotify_first_graph_v1"
         const val UndoSteps = 20
     }
 }

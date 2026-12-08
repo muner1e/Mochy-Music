@@ -75,9 +75,9 @@ object AppRoutes {
     fun isService(id: String): Boolean = id != SlotItems.Catalog && id != SlotItems.Local
 
     private val Defaults = mapOf(
-        Slot.Search to listOf(SlotItems.Catalog),
-        Slot.Home to listOf(SlotItems.Catalog),
-        Slot.Queue to listOf(SlotItems.Catalog),
-        Slot.Share to listOf(SlotItems.Catalog),
+        Slot.Search to listOf(com.mochyy.mochymusic.module.ServiceIds.SPOTIFY, SlotItems.Catalog),
+        Slot.Home to listOf(com.mochyy.mochymusic.module.ServiceIds.SPOTIFY, SlotItems.Catalog),
+        Slot.Queue to listOf(com.mochyy.mochymusic.module.ServiceIds.SPOTIFY, SlotItems.Catalog, SlotItems.Local),
+        Slot.Share to listOf(com.mochyy.mochymusic.module.ServiceIds.SPOTIFY, SlotItems.Catalog),
     )
 }

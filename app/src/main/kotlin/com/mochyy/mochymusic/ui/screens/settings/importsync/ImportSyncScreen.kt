@@ -114,12 +114,12 @@ fun ImportSyncScreen(
                     onClick = { navController.navigate(ImportProvidersRoute) },
                 ),
                 SettingsItem(
-                    title = { Text(stringResource(R.string.import_sync_sync_title)) },
+                    title = { Text("Spotify Premium & Sync") },
                     highlightKey = "Sync",
-                    descriptionText = if (signedIn) stringResource(R.string.import_sync_sync_desc_connected) else null,
+                    descriptionText = "Sincroniza playlists, Me gusta e inicio con Spotify",
                     icon = painterResource(R.drawable.sync),
                     iconShape = CircleShape,
-                    onClick = { navController.navigate(YouTubeSyncRoute) },
+                    onClick = { navController.navigate(com.mochyy.mochymusic.ui.screens.settings.SpotifyBaseSettingsRoute) },
                 ),
                 SettingsItem(
                     title = { Text(stringResource(R.string.devices_title)) },

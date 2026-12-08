@@ -231,12 +231,12 @@ constructor(
                     matcher?.flush()
                 }
                 withContext(Dispatchers.Main) {
-                    if (CatalogBackend.isAvailable.value && !songItem.id.startsWith("svc:")) {
-                        playerConnection.playQueue(YouTubeQueue.radio(songItem.toMediaMetadata()))
-                    } else {
+                    if (serviceId == ServiceIds.SPOTIFY || !CatalogBackend.isAvailable.value || songItem.id.startsWith("svc:")) {
                         playerConnection.playQueue(
                             ListQueue(title = track.title, items = listOf(songItem.toMediaItem())),
                         )
+                    } else {
+                        playerConnection.playQueue(YouTubeQueue.radio(songItem.toMediaMetadata()))
                     }
                 }
             } finally {

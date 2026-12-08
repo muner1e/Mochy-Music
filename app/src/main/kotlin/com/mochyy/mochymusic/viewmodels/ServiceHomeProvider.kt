@@ -69,16 +69,15 @@ object ServiceHomeProvider {
         serviceId: String,
         matcher: TrackMatcher?,
     ): SongItem {
-        val matched = if (matcher != null && CatalogBackend.isAvailable.value) {
-            runCatching { matcher.match(track.toImportedTrack()) }.getOrNull()
-        } else {
-            null
-        }
-        if (matched != null) {
-            return matched.copy(
-                thumbnail = matched.thumbnail.ifBlank { track.artworkUrl.orEmpty() },
-                externalShareUrl = track.shareUrl ?: matched.externalShareUrl,
-            )
+        // For Spotify, keep the native Spotify track ID directly so Spotify App Remote plays it instantly without YouTube lookup
+        if (serviceId != ServiceIds.SPOTIFY && matcher != null && CatalogBackend.isAvailable.value) {
+            val matched = runCatching { matcher.match(track.toImportedTrack()) }.getOrNull()
+            if (matched != null) {
+                return matched.copy(
+                    thumbnail = matched.thumbnail.ifBlank { track.artworkUrl.orEmpty() },
+                    externalShareUrl = track.shareUrl ?: matched.externalShareUrl,
+                )
+            }
         }
         val syntheticId = "svc:$serviceId:${track.id ?: "${track.title}_${track.artist}".hashCode()}"
         val artistRefs = track.artist
