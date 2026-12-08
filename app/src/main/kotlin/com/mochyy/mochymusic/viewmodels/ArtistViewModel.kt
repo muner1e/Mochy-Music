@@ -191,6 +191,25 @@ class ArtistViewModel @Inject constructor(
             val hideExplicit = context.dataStore.get(HideExplicitKey, false)
             val hideVideoSongs = context.dataStore.get(HideVideoSongsKey, false)
             val hideYoutubeShorts = context.dataStore.get(HideYoutubeShortsKey, true)
+
+            // Spotify artist page: load directly from built-in SpotifyModule
+            if (artistId.startsWith("svc:spotify:artist:") || artistId.startsWith("spotify:artist:")) {
+                val spotifyMod = com.mochyy.mochymusic.backend.ServiceIntegrationBackend
+                    .module(com.mochyy.mochymusic.module.ServiceIds.SPOTIFY) as? com.mochyy.mochymusic.module.spotify.SpotifyModule
+                val spotifyPage = withContext(Dispatchers.IO) {
+                    runCatching { spotifyMod?.fetchArtistPage(artistId) }.getOrNull()
+                }
+                if (spotifyPage != null) {
+                    val filtered = if (hideExplicit) spotifyPage.filterExplicit(true) else spotifyPage
+                    _page.value = filtered
+                    _loadFailed.value = false
+                    ArtistPageCache.putPage(artistId, filtered)
+                } else if (_page.value == null) {
+                    _loadFailed.value = true
+                }
+                return@launch
+            }
+
             // the pack can still be starting when the page opens; giving up at once left the page loading for good
             if (withTimeoutOrNull(10_000) { CatalogBackend.isAvailable.first { it } } == null) return@launch
             // an artist saved without an online id (youtube uploads, local files) only has a made-up "LA…" id no source knows, so find the real one by name

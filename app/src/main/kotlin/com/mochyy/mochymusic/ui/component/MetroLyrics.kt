@@ -379,14 +379,14 @@ private fun WordLevelCanvasLyrics(
     LaunchedEffect(isActiveLine) {
         if (isActiveLine && playerConnection != null) {
 
-            var lastPlayerPos = playerConnection.player.currentPosition
+            var lastPlayerPos = playerConnection.effectivePositionMs
             var lastUpdateTime = System.currentTimeMillis()
 
             while (isActive) {
                 withFrameMillis {
                     val now = System.currentTimeMillis()
-                    val playerPos = playerConnection.player.currentPosition
-                    val currentlyPlaying = playerConnection.player.isPlaying
+                    val playerPos = playerConnection.effectivePositionMs
+                    val currentlyPlaying = playerConnection.isEffectivelyPlayingNow
 
                     if (playerPos != lastPlayerPos) {
                         lastPlayerPos = playerPos

@@ -719,7 +719,7 @@ internal fun FollowingLyrics(
                                 suppressEffects = userScrollingState.value,
                                 onClick = {
                                     if (!unsynced) {
-                                        connection.player.seekTo(row.entry.time)
+                                        connection.seekTo(row.entry.time)
                                         followPlayback = true
                                     }
                                 },

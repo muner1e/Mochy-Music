@@ -630,22 +630,24 @@ class PlayerConnection(
         progressNudge.tryEmit(Unit)
 
         val currentMeta = snap.song
-        if (currentMeta != null && currentMeta.id != lastSpotifyLyricsSongId) {
+        val exactDurationSec = (snap.durationMs / 1000L).toInt()
+        if (currentMeta != null && exactDurationSec > 0 && currentMeta.id != lastSpotifyLyricsSongId) {
             lastSpotifyLyricsSongId = currentMeta.id
+            val metaForLyrics = if (currentMeta.duration <= 0) currentMeta.copy(duration = exactDurationSec) else currentMeta
             spotifyLyricsJob?.cancel()
             spotifyLyricsJob = scope.launch(kotlinx.coroutines.Dispatchers.IO) {
                 runCatching {
-                    val existing = database.lyrics(currentMeta.id).first()?.takeIf { it.stillStands() }
+                    val existing = database.lyrics(metaForLyrics.id).first()?.takeIf { it.stillStands() }
                     if (existing == null) {
                         val helper = dagger.hilt.android.EntryPointAccessors
                             .fromApplication(context.applicationContext, com.mochyy.mochymusic.di.LyricsHelperEntryPoint::class.java)
                             .lyricsHelper()
-                        val found = helper.getLyrics(currentMeta)
+                        val found = helper.getLyrics(metaForLyrics)
                         if (found.provider != com.mochyy.mochymusic.lyrics.LyricsHelper.NoConnectionProvider) {
                             database.query {
                                 upsert(
                                     com.mochyy.mochymusic.db.entities.LyricsEntity.fromLookup(
-                                        currentMeta.id,
+                                        metaForLyrics.id,
                                         found.lyrics,
                                         found.provider,
                                     )

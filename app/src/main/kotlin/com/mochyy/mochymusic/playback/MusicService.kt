@@ -5140,6 +5140,13 @@ class MusicService :
     override fun onBind(intent: Intent?) = super.onBind(intent) ?: binder
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        // Pause & detach Spotify App Remote whenever Mochy is closed from Recents
+        runCatching {
+            dagger.hilt.android.EntryPointAccessors
+                .fromApplication(applicationContext, com.mochyy.mochymusic.playback.spotify.SpotifyRemoteEntryPoint::class.java)
+                .spotifyRemoteEngine()
+                .pauseAndDisconnect()
+        }
         if (dataStore.get(StopPlaybackOnTaskRemovedKey, false)) {
             player.stop()
             stopSelf()

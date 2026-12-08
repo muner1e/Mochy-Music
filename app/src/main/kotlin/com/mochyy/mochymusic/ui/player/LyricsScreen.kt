@@ -823,7 +823,7 @@ fun LyricsScreen(
                                     onClick = {
                                         // Untimed lines have nowhere to seek to.
                                         if (!unsynced) {
-                                            playerConnection.player.seekTo(entry.time)
+                                            playerConnection.seekTo(entry.time)
                                             followPlayback = true
                                         }
                                     },

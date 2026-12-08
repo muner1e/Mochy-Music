@@ -263,7 +263,7 @@ internal fun TerminalLyricsScreen(
                                     .fillMaxWidth()
                                     .background(rowBg)
                                     .clickable(enabled = !isPlain) {
-                                        playerConnection.player.seekTo(entry.time)
+                                        playerConnection.seekTo(entry.time)
                                     }
                                     .padding(horizontal = 6.dp, vertical = 4.dp),
                                 verticalAlignment = Alignment.Top,

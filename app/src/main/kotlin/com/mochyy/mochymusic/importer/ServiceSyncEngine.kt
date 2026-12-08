@@ -559,6 +559,18 @@ class ServiceSyncEngine @Inject constructor(
             val importedTracks = rawTracks.map { it.toImportedTrack() }
 
             val localPlaylistId = if (existingLocal != null) {
+                // Repair previously auto-synced Spotify playlists that were saved without bookmarkedAt (hidden from Library)
+                if (existingLocal.playlist.bookmarkedAt == null || (existingLocal.playlist.thumbnailUrl == null && remote.artworkUrl != null)) {
+                    database.withTransaction {
+                        update(
+                            existingLocal.playlist.copy(
+                                bookmarkedAt = existingLocal.playlist.bookmarkedAt ?: LocalDateTime.now(),
+                                thumbnailUrl = existingLocal.playlist.thumbnailUrl ?: remote.artworkUrl,
+                            )
+                        )
+                    }
+                    updatedCount++
+                }
                 existingLocal.id
             } else {
                 val created = PlaylistEntity(
@@ -566,6 +578,7 @@ class ServiceSyncEngine @Inject constructor(
                     thumbnailUrl = remote.artworkUrl,
                     description = remote.description,
                     isEditable = remote.isEditable,
+                    bookmarkedAt = LocalDateTime.now(),
                     isAutoSync = true,
                     remoteSongCount = remote.trackCount ?: rawTracks.size,
                 )

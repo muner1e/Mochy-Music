@@ -324,8 +324,14 @@ fun OnlineSearchResult(
                                         subtitle = listOfNotNull("Artist", topArtist.genres.firstOrNull(), activeServiceName).joinToString(" · "),
                                         artworkUrl = topArtist.artworkUrl,
                                         circle = true,
-                                        onClick = { viewModel.startArtistRadio(topArtist, playerConnection) },
-                                        onSecondaryAction = { submit(topArtist.name) },
+                                        onClick = {
+                                            if (viewModel.activeServiceId == com.mochyy.mochymusic.module.ServiceIds.SPOTIFY) {
+                                                navController.navigate("artist/svc:spotify:artist:${topArtist.id}")
+                                            } else {
+                                                viewModel.startArtistRadio(topArtist, playerConnection)
+                                            }
+                                        },
+                                        onSecondaryAction = { viewModel.startArtistRadio(topArtist, playerConnection) },
                                     )
                                     Spacer(modifier = Modifier.height(16.dp))
                                 }
@@ -394,7 +400,13 @@ fun OnlineSearchResult(
                                     artworkUrl = artist.artworkUrl,
                                     circle = true,
                                     shareUrl = artist.shareUrl,
-                                    onClick = { submit(artist.name) },
+                                    onClick = {
+                                        if (viewModel.activeServiceId == com.mochyy.mochymusic.module.ServiceIds.SPOTIFY) {
+                                            navController.navigate("artist/svc:spotify:artist:${artist.id}")
+                                        } else {
+                                            submit(artist.name)
+                                        }
+                                    },
                                     onRadio = { viewModel.startArtistRadio(artist, playerConnection) },
                                     onCopyLink = { url ->
                                         if (ServiceLinkResolver.copyToClipboard(recentContext, artist.name, url)) {
@@ -423,7 +435,13 @@ fun OnlineSearchResult(
                                     artworkUrl = album.artworkUrl,
                                     circle = false,
                                     shareUrl = album.shareUrl,
-                                    onClick = { submit("${album.name} ${album.artist}".trim()) },
+                                    onClick = {
+                                        if (viewModel.activeServiceId == com.mochyy.mochymusic.module.ServiceIds.SPOTIFY) {
+                                            navController.navigate("album/svc:spotify:album:${album.id}")
+                                        } else {
+                                            submit("${album.name} ${album.artist}".trim())
+                                        }
+                                    },
                                     onCopyLink = { url ->
                                         if (ServiceLinkResolver.copyToClipboard(recentContext, album.name, url)) {
                                             TopToaster.show(

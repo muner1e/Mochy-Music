@@ -67,6 +67,25 @@ constructor(
             // a saved album can start its automix before YouTube has answered
             album?.album?.playlistId?.let { if (playlistId.value.isEmpty()) playlistId.value = it }
             album?.artists?.firstOrNull()?.id?.let(::loadMoreByArtist)
+            // Spotify album page: load directly from built-in SpotifyModule
+            if (albumId.startsWith("svc:spotify:album:") || albumId.startsWith("spotify:album:")) {
+                val spotifyMod = com.mochyy.mochymusic.backend.ServiceIntegrationBackend
+                    .module(com.mochyy.mochymusic.module.ServiceIds.SPOTIFY) as? com.mochyy.mochymusic.module.spotify.SpotifyModule
+                val spotifyAlbum = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    runCatching { spotifyMod?.fetchAlbumPage(albumId) }.getOrNull()
+                }
+                if (spotifyAlbum != null) {
+                    loadFailed.value = false
+                    playlistId.value = spotifyAlbum.album.playlistId
+                    database.transaction {
+                        if (album == null) insert(spotifyAlbum) else update(album.album, spotifyAlbum, album.artists)
+                    }
+                } else if (album == null) {
+                    loadFailed.value = true
+                }
+                return@launch
+            }
+
             // the pack can still be starting when the page opens; giving up at once left the page loading for good
             if (withTimeoutOrNull(10_000) { CatalogBackend.isAvailable.first { it } } == null) return@launch
             CatalogBackend

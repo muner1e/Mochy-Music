@@ -147,6 +147,12 @@ class SpotifyRemoteEngine @Inject constructor(
     // Maps Mochy song id -> spotify:track:<id>
     private val songIdToSpotifyUri = ConcurrentHashMap<String, String>()
 
+    // Prevents stale Spotify PlayerState callbacks from snapping the seekbar back right after a user seek
+    @Volatile
+    private var seekLockUntilMs: Long = 0L
+    @Volatile
+    private var pendingSeekTargetMs: Long = -1L
+
     // Tracks queued from Mochy so the Queue sheet can display upcoming items
     @Volatile
     private var pendingUpNext: List<MediaMetadata> = emptyList()
@@ -407,11 +413,24 @@ class SpotifyRemoteEngine @Inject constructor(
             else -> Player.REPEAT_MODE_OFF
         }
 
+        val incomingPos = state.playbackPosition.coerceAtLeast(0L)
+        val effectivePos = if (now < seekLockUntilMs && pendingSeekTargetMs >= 0L) {
+            if (kotlin.math.abs(incomingPos - pendingSeekTargetMs) <= 2_500L) {
+                seekLockUntilMs = 0L
+                pendingSeekTargetMs = -1L
+                incomingPos
+            } else {
+                _snapshot.value?.positionAt(now) ?: pendingSeekTargetMs
+            }
+        } else {
+            incomingPos
+        }
+
         _snapshot.value = SpotifyPlaybackSnapshot(
             trackUri = track?.uri,
             song = metadata,
             isPlaying = !state.isPaused,
-            positionMs = state.playbackPosition.coerceAtLeast(0L),
+            positionMs = effectivePos,
             durationMs = (track?.duration ?: 0L).coerceAtLeast(0L),
             playbackSpeed = state.playbackSpeed.takeIf { it > 0f } ?: 1f,
             readAtMs = now,
@@ -430,10 +449,14 @@ class SpotifyRemoteEngine @Inject constructor(
         val artworkUrl = spotifyImageUrl(track.imageUri?.raw) ?: cached?.thumbnailUrl
         val artists = track.artists?.mapNotNull { artist ->
             val name = artist?.name?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            MediaMetadata.Artist(id = artist.uri, name = name)
+            val navId = extractSpotifyArtistId(artist.uri)?.let { "svc:spotify:artist:$it" } ?: artist.uri
+            MediaMetadata.Artist(id = navId, name = name)
         }.orEmpty().ifEmpty {
             track.artist?.name?.takeIf { it.isNotBlank() }
-                ?.let { listOf(MediaMetadata.Artist(id = track.artist?.uri, name = it)) }
+                ?.let {
+                    val navId = extractSpotifyArtistId(track.artist?.uri)?.let { id -> "svc:spotify:artist:$id" } ?: track.artist?.uri
+                    listOf(MediaMetadata.Artist(id = navId, name = it))
+                }
                 ?: cached?.artists.orEmpty()
         }
         val durationSec = ((track.duration) / 1000L).toInt().takeIf { it > 0 } ?: (cached?.duration ?: -1)
@@ -631,10 +654,76 @@ class SpotifyRemoteEngine @Inject constructor(
         runOnRemote { it.playerApi.pause() }
     }
 
+    /** Pauses Spotify playback immediately and disconnects App Remote when Mochy is closed from Recents. */
+    fun pauseAndDisconnect() {
+        queueJob?.cancel()
+        queueJob = null
+        val remote = appRemote
+        mainHandler.post {
+            if (remote != null && remote.isConnected) {
+                runCatching { remote.playerApi.pause() }
+                // Wait briefly so the pause binder call is delivered to Spotify before disconnecting
+                mainHandler.postDelayed({
+                    runCatching { playerStateSub?.cancel() }
+                    playerStateSub = null
+                    runCatching { SpotifyAppRemote.disconnect(remote) }
+                    appRemote = null
+                    _snapshot.value = null
+                    _connectionState.value = SpotifyConnectionState.Disconnected
+                }, 250L)
+            } else {
+                disconnect()
+            }
+        }
+    }
+
     fun seekTo(positionMs: Long) {
         val clamped = positionMs.coerceAtLeast(0L)
-        _snapshot.update { it?.copy(positionMs = clamped, readAtMs = System.currentTimeMillis()) }
-        runOnRemote { it.playerApi.seekTo(clamped) }
+        val now = System.currentTimeMillis()
+        pendingSeekTargetMs = clamped
+        seekLockUntilMs = now + 1_500L
+        _snapshot.update { it?.copy(positionMs = clamped, readAtMs = now) }
+
+        val remote = appRemote
+        if (remote != null && remote.isConnected) {
+            mainHandler.post {
+                runCatching {
+                    remote.playerApi.seekTo(clamped)
+                        .setErrorCallback { err ->
+                            Timber.tag(TAG).w(err, "AppRemote seekTo failed; trying Web API seek")
+                            seekViaWebApi(clamped)
+                        }
+                }.onFailure {
+                    seekViaWebApi(clamped)
+                }
+            }
+        } else {
+            seekViaWebApi(clamped)
+        }
+    }
+
+    private fun seekViaWebApi(positionMs: Long) {
+        scope.launch(Dispatchers.IO) {
+            val modToken = (ServiceIntegrationBackend.module(ServiceIds.SPOTIFY) as? SpotifyModule)?.activeBearerToken()
+            val token = oauthAccessToken?.takeIf { System.currentTimeMillis() < oauthExpiryMs } ?: modToken ?: return@launch
+            runCatching {
+                val url = java.net.URL("https://api.spotify.com/v1/me/player/seek?position_ms=$positionMs")
+                val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "PUT"
+                    connectTimeout = 6_000
+                    readTimeout = 6_000
+                    setRequestProperty("Authorization", "Bearer $token")
+                    setRequestProperty("Content-Length", "0")
+                    doOutput = true
+                }
+                try {
+                    conn.outputStream.close()
+                    Timber.tag(TAG).d("Web API seek(%d) -> HTTP %d", positionMs, conn.responseCode)
+                } finally {
+                    conn.disconnect()
+                }
+            }
+        }
     }
 
     fun skipNext() {
@@ -815,6 +904,18 @@ class SpotifyRemoteEngine @Inject constructor(
             """(?:spotify:track:|svc:spotify:|open\.spotify\.com/(?:intl-[a-zA-Z-]+/)?track/)([A-Za-z0-9]{22})""",
             RegexOption.IGNORE_CASE,
         )
+
+        private val SPOTIFY_ARTIST_ID_REGEX = Regex(
+            """(?:spotify:artist:|svc:spotify:artist:|open\.spotify\.com/(?:intl-[a-zA-Z-]+/)?artist/)([A-Za-z0-9]{22})""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        fun extractSpotifyArtistId(raw: String?): String? {
+            if (raw.isNullOrBlank()) return null
+            val trimmed = raw.trim()
+            if (trimmed.matches(Regex("""^[A-Za-z0-9]{22}$"""))) return trimmed
+            return SPOTIFY_ARTIST_ID_REGEX.find(trimmed)?.groupValues?.get(1)
+        }
 
         fun extractSpotifyTrackUri(raw: String?): String? {
             if (raw.isNullOrBlank()) return null

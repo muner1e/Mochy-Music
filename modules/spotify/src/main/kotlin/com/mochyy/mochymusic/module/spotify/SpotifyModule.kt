@@ -420,6 +420,198 @@ class SpotifyModule : ServiceIntegrationModule, ModuleIdentity {
     /** exposes sp_dc cookie so host Canvas/importer can keep sessions unified */
     fun currentSpDcCookie(): String? = spDc
 
+    // ---- Native Artist & Album Pages for Mochy UI ----------------------------------------------
+
+    suspend fun fetchArtistPage(rawArtistId: String): com.mochyy.mochymusic.module.catalog.ArtistPage? {
+        val artistId = extractArtistId(rawArtistId) ?: return null
+        ensureToken() ?: return null
+        val market = candidateMarkets().firstOrNull() ?: "US"
+        val artistObj = webApiGetJson("$ApiBase/artists/$artistId") ?: return null
+        val name = artistObj.str("name") ?: return null
+        val photo = largestImage(artistObj["images"] as? JsonArray)
+        val followers = artistObj.obj("followers")?.num("total")
+        val genres = (artistObj["genres"] as? JsonArray).orEmpty()
+            .mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+        val shareUrl = artistObj.obj("external_urls")?.str("spotify") ?: "https://open.spotify.com/artist/$artistId"
+
+        val topTracksRes = webApiGetJson("$ApiBase/artists/$artistId/top-tracks?market=$market")
+            ?: webApiGetJson("$ApiBase/search?q=${enc("artist:\"$name\"")}&type=track&limit=10&market=$market")
+            ?: webApiGetJson("$ApiBase/search?q=${enc(name)}&type=track&limit=10")
+
+        val rawTopTracks = (topTracksRes?.get("tracks") as? JsonArray)
+            ?: (topTracksRes?.path("tracks", "items") as? JsonArray)
+            ?: JsonArray(emptyList())
+
+        val topSongs = rawTopTracks.mapNotNull { elem ->
+            val t = elem as? JsonObject ?: return@mapNotNull null
+            webApiTrackToSongItem(t)
+        }.distinctBy { it.id }
+
+        val albumsRes = webApiGetJson("$ApiBase/artists/$artistId/albums?include_groups=album,single&limit=20&market=$market")
+            ?: webApiGetJson("$ApiBase/search?q=${enc("artist:\"$name\"")}&type=album&limit=10&market=$market")
+            ?: webApiGetJson("$ApiBase/search?q=${enc(name)}&type=album&limit=10")
+
+        val rawAlbums = (albumsRes?.get("items") as? JsonArray)
+            ?: (albumsRes?.path("albums", "items") as? JsonArray)
+            ?: JsonArray(emptyList())
+
+        val albumsList = mutableListOf<com.mochyy.mochymusic.module.catalog.AlbumItem>()
+        val singlesList = mutableListOf<com.mochyy.mochymusic.module.catalog.AlbumItem>()
+        val seenAlbums = HashSet<String>()
+        rawAlbums.forEach { elem ->
+            val a = elem as? JsonObject ?: return@forEach
+            val aid = a.str("id") ?: return@forEach
+            if (!seenAlbums.add(aid)) return@forEach
+            val title = a.str("name") ?: return@forEach
+            val aArtists = (a["artists"] as? JsonArray).orEmpty().mapNotNull { ae ->
+                val ao = ae as? JsonObject ?: return@mapNotNull null
+                val an = ao.str("name") ?: return@mapNotNull null
+                com.mochyy.mochymusic.module.catalog.CatalogArtistRef(
+                    name = an,
+                    id = ao.str("id")?.let { "svc:spotify:artist:$it" },
+                )
+            }
+            val item = com.mochyy.mochymusic.module.catalog.AlbumItem(
+                browseId = "svc:spotify:album:$aid",
+                playlistId = "svc:spotify:album:$aid",
+                title = title,
+                artists = aArtists.ifEmpty { listOf(com.mochyy.mochymusic.module.catalog.CatalogArtistRef(name, "svc:spotify:artist:$artistId")) },
+                year = a.str("release_date")?.take(4)?.toIntOrNull(),
+                thumbnail = largestImage(a["images"] as? JsonArray).orEmpty(),
+                externalShareUrl = a.obj("external_urls")?.str("spotify") ?: shareUrlFor("album", aid),
+            )
+            val group = a.str("album_group") ?: a.str("album_type")
+            if (group == "single") singlesList += item else albumsList += item
+        }
+
+        val sections = buildList {
+            if (topSongs.isNotEmpty()) {
+                add(com.mochyy.mochymusic.module.catalog.ArtistSection(title = "Songs", items = topSongs))
+            }
+            if (albumsList.isNotEmpty()) {
+                add(com.mochyy.mochymusic.module.catalog.ArtistSection(title = "Albums", items = albumsList))
+            }
+            if (singlesList.isNotEmpty()) {
+                add(com.mochyy.mochymusic.module.catalog.ArtistSection(title = "Singles", items = singlesList))
+            }
+        }
+
+        val followersLabel = followers?.let { count ->
+            when {
+                count >= 1_000_000L -> String.format("%.1fM followers", count / 1_000_000.0)
+                count >= 1_000L -> String.format("%.1fK followers", count / 1_000.0)
+                else -> "$count followers"
+            }
+        }
+
+        return com.mochyy.mochymusic.module.catalog.ArtistPage(
+            artist = com.mochyy.mochymusic.module.catalog.ArtistItem(
+                id = "svc:spotify:artist:$artistId",
+                title = name,
+                thumbnail = photo,
+                externalShareUrl = shareUrl,
+            ),
+            sections = sections,
+            description = genres.takeIf { it.isNotEmpty() }?.joinToString(" · "),
+            subscriberCountText = followersLabel,
+        )
+    }
+
+    suspend fun fetchAlbumPage(rawAlbumId: String): com.mochyy.mochymusic.module.catalog.AlbumPage? {
+        val albumId = extractAlbumId(rawAlbumId) ?: return null
+        ensureToken() ?: return null
+        val market = candidateMarkets().firstOrNull() ?: "US"
+        val albumObj = webApiGetJson("$ApiBase/albums/$albumId?market=$market")
+            ?: webApiGetJson("$ApiBase/albums/$albumId")
+            ?: return null
+        val title = albumObj.str("name") ?: return null
+        val cover = largestImage(albumObj["images"] as? JsonArray).orEmpty()
+        val albumArtists = (albumObj["artists"] as? JsonArray).orEmpty().mapNotNull { ae ->
+            val ao = ae as? JsonObject ?: return@mapNotNull null
+            val an = ao.str("name") ?: return@mapNotNull null
+            com.mochyy.mochymusic.module.catalog.CatalogArtistRef(
+                name = an,
+                id = ao.str("id")?.let { "svc:spotify:artist:$it" },
+            )
+        }
+        val albumRef = com.mochyy.mochymusic.module.catalog.CatalogAlbumRef(name = title, id = "svc:spotify:album:$albumId")
+        val tracks = mutableListOf<com.mochyy.mochymusic.module.catalog.SongItem>()
+        val firstTracks = albumObj.obj("tracks")
+        (firstTracks?.get("items") as? JsonArray).orEmpty().forEach { elem ->
+            val t = elem as? JsonObject ?: return@forEach
+            webApiTrackToSongItem(t, fallbackAlbum = albumRef, fallbackCover = cover)?.let { tracks += it }
+        }
+        var next = firstTracks?.str("next")?.takeIf { it.startsWith(ApiBase) }
+        var pages = 0
+        while (next != null && pages++ < 20) {
+            val pObj = webApiGetJson(next) ?: break
+            (pObj["items"] as? JsonArray).orEmpty().forEach { elem ->
+                val t = elem as? JsonObject ?: return@forEach
+                webApiTrackToSongItem(t, fallbackAlbum = albumRef, fallbackCover = cover)?.let { tracks += it }
+            }
+            next = pObj.str("next")?.takeIf { it.startsWith(ApiBase) }
+        }
+        val albumItem = com.mochyy.mochymusic.module.catalog.AlbumItem(
+            browseId = "svc:spotify:album:$albumId",
+            playlistId = "svc:spotify:album:$albumId",
+            title = title,
+            artists = albumArtists,
+            year = albumObj.str("release_date")?.take(4)?.toIntOrNull(),
+            thumbnail = cover,
+            externalShareUrl = albumObj.obj("external_urls")?.str("spotify") ?: shareUrlFor("album", albumId),
+        )
+        return com.mochyy.mochymusic.module.catalog.AlbumPage(
+            album = albumItem,
+            songs = tracks,
+        )
+    }
+
+    private fun webApiTrackToSongItem(
+        obj: JsonObject,
+        fallbackAlbum: com.mochyy.mochymusic.module.catalog.CatalogAlbumRef? = null,
+        fallbackCover: String? = null,
+    ): com.mochyy.mochymusic.module.catalog.SongItem? {
+        if (obj.str("type") == "episode") return null
+        val id = obj.str("id") ?: return null
+        val title = obj.str("name") ?: return null
+        val artists = (obj["artists"] as? JsonArray).orEmpty().mapNotNull { ae ->
+            val ao = ae as? JsonObject ?: return@mapNotNull null
+            val an = ao.str("name") ?: return@mapNotNull null
+            com.mochyy.mochymusic.module.catalog.CatalogArtistRef(
+                name = an,
+                id = ao.str("id")?.let { "svc:spotify:artist:$it" },
+            )
+        }
+        val albumObj = obj.obj("album")
+        val albumRef = albumObj?.let { ao ->
+            val aid = ao.str("id")
+            val an = ao.str("name")
+            if (aid != null && an != null) com.mochyy.mochymusic.module.catalog.CatalogAlbumRef(an, "svc:spotify:album:$aid") else null
+        } ?: fallbackAlbum
+        val cover = largestImage(albumObj?.get("images") as? JsonArray) ?: fallbackCover.orEmpty()
+        val durationSec = obj.num("duration_ms")?.let { (it / 1000L).toInt() }
+        val explicit = (obj["explicit"] as? JsonPrimitive)?.booleanOrNull ?: false
+        return com.mochyy.mochymusic.module.catalog.SongItem(
+            id = "svc:spotify:$id",
+            title = title,
+            artists = artists,
+            album = albumRef,
+            duration = durationSec,
+            thumbnail = cover,
+            explicit = explicit,
+            externalShareUrl = obj.obj("external_urls")?.str("spotify") ?: shareUrlFor("track", id),
+        )
+    }
+
+    private fun extractAlbumId(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val trimmed = raw.trim()
+        if (trimmed.matches(Regex("""^[A-Za-z0-9]{22}$"""))) return trimmed
+        Regex("""(?:spotify:album:|svc:spotify:album:|open\.spotify\.com/(?:intl-[a-zA-Z-]+/)?album/)([A-Za-z0-9]{22})""", RegexOption.IGNORE_CASE)
+            .find(trimmed)?.groupValues?.get(1)?.let { return it }
+        return null
+    }
+
     // ---- Search, Home, Algorithm, Top Stats, History & Two-Way Writes --------------------------
 
     override suspend fun search(query: String, limit: Int): IntegrationSearchResult {
@@ -860,7 +1052,7 @@ class SpotifyModule : ServiceIntegrationModule, ModuleIdentity {
         if (raw.isNullOrBlank()) return null
         val trimmed = raw.trim()
         if (trimmed.matches(Regex("""^[A-Za-z0-9]{22}$"""))) return trimmed
-        Regex("""(?:spotify:artist:|open\.spotify\.com/(?:intl-[a-zA-Z-]+/)?artist/)([A-Za-z0-9]{22})""", RegexOption.IGNORE_CASE)
+        Regex("""(?:spotify:artist:|svc:spotify:artist:|open\.spotify\.com/(?:intl-[a-zA-Z-]+/)?artist/)([A-Za-z0-9]{22})""", RegexOption.IGNORE_CASE)
             .find(trimmed)?.groupValues?.get(1)?.let { return it }
         return null
     }
