@@ -96,7 +96,9 @@ object SlotRows {
             fun row(id: String, usable: Boolean): StackRow = rowFor(slot, id, byId[id], usable, id in paused, inputs)
             val (rows, addable) = if (slot.switchOnly) emptyList<StackRow>() to emptyList() else when (slot) {
                 Slot.Stream -> streamRows(inputs.streamOrder, byId).map { row(it, inputs.usableForStream(it)) } to emptyList()
-                Slot.Download -> streamRows(inputs.downloadOrder, byId).map { row(it, inputs.usableForDownload(it)) } to emptyList()
+                Slot.Download -> streamRows(inputs.downloadOrder, byId)
+                    .filter { it != ServiceIds.SPOTIFY }
+                    .map { row(it, inputs.usableForDownload(it)) } to emptyList()
                 Slot.Lyrics -> inputs.lyricsOrder.map { row(it, true) } to emptyList()
                 Slot.Canvas -> inputs.canvasOrder.map { row(it, inputs.hasCanvas) } to emptyList()
                 Slot.Looks -> inputs.entries.filter { it.adds(ModuleFeature.Look) }.map { row(it.id, it.active) } to emptyList()

@@ -22,6 +22,7 @@ import com.mochyy.mochymusic.constants.SpotifySyncLikesKey
 import com.mochyy.mochymusic.constants.SpotifySyncPlaylistsKey
 import com.mochyy.mochymusic.db.MusicDatabase
 import com.mochyy.mochymusic.db.entities.Event
+import com.mochyy.mochymusic.db.entities.PlaylistEntity
 import com.mochyy.mochymusic.db.entities.PlaylistSongMap
 import com.mochyy.mochymusic.db.entities.SongEntity
 import com.mochyy.mochymusic.extensions.isInternetConnected
@@ -341,7 +342,8 @@ class ServiceSyncEngine @Inject constructor(
                     val userPlaylists = prefetchedPlaylists.filterNot { it.isLiked || it.isLibrary }
                     if (userPlaylists.isNotEmpty()) {
                         updateStatus(serviceId) { it.copy(label = "Checking playlists…") }
-                        playlistsUpdated = syncPlaylistsLocked(serviceId, userPlaylists, maxPlaylists = if (manual) 30 else 8)
+                        val maxPl = if (serviceId == ServiceIds.SPOTIFY) (if (manual) 50 else 30) else (if (manual) 30 else 8)
+                        playlistsUpdated = syncPlaylistsLocked(serviceId, userPlaylists, maxPlaylists = maxPl)
                     }
                 }
 
@@ -488,7 +490,9 @@ class ServiceSyncEngine @Inject constructor(
         }
         if (candidates.isEmpty()) return 0
 
-        val matcher = if (CatalogBackend.isAvailable.value) TrackMatcher(ImportMatches.get(context), source) else null
+        val matcher = if (serviceId != ServiceIds.SPOTIFY && CatalogBackend.isAvailable.value) {
+            TrackMatcher(ImportMatches.get(context), source)
+        } else null
         val matched = resolveTracksFast(
             serviceId = serviceId,
             tracks = candidates,
@@ -528,52 +532,80 @@ class ServiceSyncEngine @Inject constructor(
         val existingImported = database.importedPlaylists().first()
             .filter { it.source == source.key && it.remoteId != null }
             .associateBy { it.remoteId }
-        val targets = remotePlaylists.filter { it.id in existingImported }.take(maxPlaylists)
+
+        // For Spotify, auto-link & sync ALL remote playlists (owned + followed) into Mochy's Library automatically
+        val targets = if (serviceId == ServiceIds.SPOTIFY) {
+            remotePlaylists.take(maxPlaylists)
+        } else {
+            remotePlaylists.filter { it.id in existingImported }.take(maxPlaylists)
+        }
         if (targets.isEmpty()) return 0
 
-        val matcher = if (CatalogBackend.isAvailable.value) TrackMatcher(ImportMatches.get(context), source) else null
+        val matcher = if (serviceId != ServiceIds.SPOTIFY && CatalogBackend.isAvailable.value) {
+            TrackMatcher(ImportMatches.get(context), source)
+        } else null
         var updatedCount = 0
 
         targets.forEachIndexed { idx, remote ->
-            val imp = existingImported[remote.id] ?: return@forEachIndexed
-            val localPlaylist = database.playlist(imp.playlistId).first() ?: return@forEachIndexed
+            val imp = existingImported[remote.id]
+            val existingLocal = imp?.let { database.playlist(it.playlistId).first() }
+            val isNewPlaylist = existingLocal == null
+
             updateStatus(serviceId) {
                 it.copy(label = "Syncing playlist ${idx + 1}/${targets.size}: ${remote.name}…")
             }
             val rawTracks = mod.playlistTracks(remote)
-            if (rawTracks.isEmpty()) return@forEachIndexed
+            if (rawTracks.isEmpty() && isNewPlaylist) return@forEachIndexed
             val importedTracks = rawTracks.map { it.toImportedTrack() }
 
-            val freshImported = record.newTracks(imp.playlistId, importedTracks)
-            if (freshImported.isEmpty()) return@forEachIndexed
+            val localPlaylistId = if (existingLocal != null) {
+                existingLocal.id
+            } else {
+                val created = PlaylistEntity(
+                    name = remote.name,
+                    thumbnailUrl = remote.artworkUrl,
+                    description = remote.description,
+                    isEditable = remote.isEditable,
+                    isAutoSync = true,
+                    remoteSongCount = remote.trackCount ?: rawTracks.size,
+                )
+                database.withTransaction { insert(created) }
+                created.id
+            }
 
-            val freshKeys = freshImported.mapTo(HashSet()) { normalizedTrackKey(it.title, it.artist) }
-            val freshRaw = rawTracks.filter { normalizedTrackKey(it.title, it.artist) in freshKeys }
-                .ifEmpty { rawTracks.takeLast(freshImported.size) }
+            val freshRaw = if (isNewPlaylist) {
+                rawTracks
+            } else {
+                val freshImported = record.newTracks(localPlaylistId, importedTracks)
+                if (freshImported.isEmpty()) return@forEachIndexed
+                val freshKeys = freshImported.mapTo(HashSet()) { normalizedTrackKey(it.title, it.artist) }
+                rawTracks.filter { normalizedTrackKey(it.title, it.artist) in freshKeys }
+                    .ifEmpty { rawTracks.takeLast(freshImported.size) }
+            }
 
             val matched = resolveTracksFast(
                 serviceId = serviceId,
                 tracks = freshRaw,
                 matcher = matcher,
             ).map { it.second }.distinctBy { it.id }
-            if (matched.isEmpty()) return@forEachIndexed
+            if (matched.isEmpty() && !isNewPlaylist) return@forEachIndexed
 
-            val existingSongs = database.playlistSongs(imp.playlistId).first()
+            val existingSongs = database.playlistSongs(localPlaylistId).first()
             val existingIds = existingSongs.mapTo(HashSet()) { it.song.id }
             var nextPos = (existingSongs.maxOfOrNull { it.map.position } ?: -1) + 1
             val toAdd = matched.filter { it.id !in existingIds }
-            if (toAdd.isNotEmpty()) {
+            if (toAdd.isNotEmpty() || isNewPlaylist) {
                 database.withTransaction {
                     toAdd.forEach { item ->
                         insert(item.toMediaMetadata())
-                        insert(PlaylistSongMap(songId = item.id, playlistId = localPlaylist.id, position = nextPos++))
+                        insert(PlaylistSongMap(songId = item.id, playlistId = localPlaylistId, position = nextPos++))
                     }
                 }
                 updatedCount++
             }
             record.remember(
                 source = source,
-                playlistId = imp.playlistId,
+                playlistId = localPlaylistId,
                 tracks = importedTracks,
                 origin = PlaylistOrigin(remoteId = remote.id, remoteUrl = remote.shareUrl),
             )

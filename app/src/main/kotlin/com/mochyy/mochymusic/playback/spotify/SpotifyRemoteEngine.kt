@@ -167,6 +167,9 @@ class SpotifyRemoteEngine @Inject constructor(
         }
     }
 
+    @Volatile
+    private var autoSyncTriggered = false
+
     private suspend fun syncTokenToSpotifyModule(token: String, expiresInSec: Int) {
         // Wait briefly for ModuleRegistry to publish built-in SpotifyModule on cold start
         var mod = ServiceIntegrationBackend.module(ServiceIds.SPOTIFY) as? SpotifyModule
@@ -178,6 +181,10 @@ class SpotifyRemoteEngine @Inject constructor(
             mod.setOfficialOAuthToken(token, expiresInSec)
             runCatching { mod.verifyAccount() }
             ServiceIntegrationBackend.notifyAccountChanged()
+            if (!autoSyncTriggered) {
+                autoSyncTriggered = true
+                com.mochyy.mochymusic.importer.ServiceSyncEngine.from(context)?.syncNow(ServiceIds.SPOTIFY)
+            }
         }
     }
 
@@ -495,6 +502,23 @@ class SpotifyRemoteEngine @Inject constructor(
                 emptyList()
             }
             pendingUpNext = following
+
+            // Publish optimistic snapshot immediately so Mochy's MiniPlayer & Full Player appear right away
+            _snapshot.value = SpotifyPlaybackSnapshot(
+                trackUri = spotifyUri,
+                song = picked,
+                isPlaying = true,
+                positionMs = 0L,
+                durationMs = (picked.duration.coerceAtLeast(0)) * 1000L,
+                playbackSpeed = 1f,
+                readAtMs = System.currentTimeMillis(),
+                shuffle = _snapshot.value?.shuffle ?: false,
+                repeatMode = _snapshot.value?.repeatMode ?: Player.REPEAT_MODE_OFF,
+                canSkipNext = true,
+                canSkipPrev = true,
+                queueTitle = currentQueueTitle,
+                upNext = following,
+            )
 
             // Silence Mochy's local ExoPlayer so both players never overlap
             withContext(Dispatchers.Main) {

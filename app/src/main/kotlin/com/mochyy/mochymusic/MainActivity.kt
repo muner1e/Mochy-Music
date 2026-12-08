@@ -608,7 +608,7 @@ class MainActivity : ComponentActivity() {
 
             // pause dynamic theme extraction while the activity is stopped so background track changes don't decode covers or recompose hidden ui
             lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
-                playerConnection.service.currentMediaMetadata.collectLatest { song ->
+                playerConnection.mediaMetadata.collectLatest { song ->
                     if (song?.thumbnailUrl != null) {
                         withContext(Dispatchers.IO) {
                             try {
@@ -826,8 +826,10 @@ class MainActivity : ComponentActivity() {
                 }
 
                 LaunchedEffect(playerConnection) {
-                    val player = playerConnection?.player ?: return@LaunchedEffect
-                    if (player.currentMediaItem == null) {
+                    val connection = playerConnection ?: return@LaunchedEffect
+                    val player = connection.player
+                    val hasAnySong = player.currentMediaItem != null || connection.mediaMetadata.value != null
+                    if (!hasAnySong) {
                         if (!playerBottomSheetState.isDismissed) {
                             playerBottomSheetState.dismiss()
                         }
@@ -838,13 +840,14 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // the steered device's song brings the mini player up even with nothing of this phone's own loaded, and it goes again once steering stops
+                // the steered device's or Spotify App Remote's song brings the mini player up even with nothing of this phone's own ExoPlayer loaded
                 LaunchedEffect(playerConnection) {
                     val connection = playerConnection ?: return@LaunchedEffect
                     connection.steeredSongId.collect { song ->
                         when {
                             song != null -> if (playerBottomSheetState.isDismissed) playerBottomSheetState.collapseSoft()
-                            connection.player.currentMediaItem == null -> if (!playerBottomSheetState.isDismissed) playerBottomSheetState.dismiss()
+                            connection.player.currentMediaItem == null && connection.mediaMetadata.value == null ->
+                                if (!playerBottomSheetState.isDismissed) playerBottomSheetState.dismiss()
                         }
                     }
                 }

@@ -49,7 +49,14 @@ class SourceModules @Inject constructor(
     val order: StateFlow<List<String>> = _order.asStateFlow()
 
     private fun readOrder(): List<String> {
-        val saved = prefs.getString("provider_order", null)?.split(',')?.filter { it.isNotBlank() }.orEmpty()
+        var saved = prefs.getString("provider_order", null)?.split(',')?.filter { it.isNotBlank() }.orEmpty()
+        if (!prefs.getBoolean("order_spotify_first_v1", false)) {
+            saved = listOf(ServiceIds.SPOTIFY) + saved.filter { it != ServiceIds.SPOTIFY }
+            prefs.edit {
+                putString("provider_order", (saved + KnownOrder).distinct().joinToString(","))
+                putBoolean("order_spotify_first_v1", true)
+            }
+        }
         return (saved + KnownOrder).distinct()
     }
 
@@ -94,18 +101,20 @@ class SourceModules @Inject constructor(
 
     /** whether [id] can play anything now: catalog backend when a pack is active, a module when on and signed in, and a module that can't even answer is passed over */
     fun isUsable(id: String): Boolean = isEnabled(id) &&
-        ((id == YouTubeId && CatalogBackend.isAvailable.value) || runCatching { module(id)?.accountState() }.getOrNull() is AccountState.SignedIn)
+        ((id == YouTubeId && CatalogBackend.isAvailable.value) ||
+            runCatching { (module(id) ?: registry.module(id))?.accountState() }.getOrNull() is AccountState.SignedIn)
 
     /** whether [id] can play now and isn't paused in the app graph's stream stack */
     fun isUsableForStream(id: String): Boolean = isUsable(id) && !AppRoutes.isPaused(Slot.Stream, id)
 
-    /** whether [id] can give a download: active catalog pack when available, or a module when on and signed in */
-    fun isUsableForDownload(id: String): Boolean = (id == YouTubeId && CatalogBackend.isAvailable.value) || isUsable(id)
+    /** whether [id] can give a download: active catalog pack when available, or a SourceModule when on and signed in */
+    fun isUsableForDownload(id: String): Boolean =
+        id != ServiceIds.SPOTIFY && ((id == YouTubeId && CatalogBackend.isAvailable.value) || isUsable(id))
 
     fun nameOf(id: String): String = if (id == YouTubeId) {
         CatalogBackend.activeProviderName.value ?: "Catalog source"
     } else {
-        module(id)?.info?.name ?: id
+        (module(id) ?: registry.module(id))?.info?.name ?: id
     }
 
     /** where a song plays from */
@@ -276,6 +285,6 @@ class SourceModules @Inject constructor(
         /** youtube music in the provider order: not a module, and needs no account */
         const val YouTubeId = "youtube"
         // modules added later (jiosaavn, link modules) aren't listed: refresh slots them in just ahead of youtube, where they get asked
-        private val KnownOrder = listOf(YouTubeId)
+        private val KnownOrder = listOf(ServiceIds.SPOTIFY, YouTubeId)
     }
 }

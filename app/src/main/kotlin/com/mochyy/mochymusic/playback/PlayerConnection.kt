@@ -152,10 +152,6 @@ class PlayerConnection(
     private val steerTarget: StateFlow<RemoteTarget?> = remote?.target ?: MutableStateFlow(null)
     private val steerNow: StateFlow<RemoteNow?> = remote?.now ?: MutableStateFlow(null)
 
-    // the song the steered device plays, null while nothing is steered or it plays nothing
-    val steeredSongId: kotlinx.coroutines.flow.Flow<String?> =
-        combine(steerTarget, steerNow) { target, now -> if (target == null) null else now?.song?.id }.distinctUntilChanged()
-
     // the remote while it steers something, so every button below knows where it goes
     private fun steering(): RemoteControl? = remote?.takeIf { steerTarget.value != null }
 
@@ -168,6 +164,16 @@ class PlayerConnection(
     private val spotifyState: StateFlow<Pair<Boolean, SpotifyPlaybackSnapshot?>> =
         combine(spotifyRemote.isActive, spotifyRemote.snapshot) { active, snap -> active to snap }
             .stateIn(scope, SharingStarted.Eagerly, false to null)
+
+    // the song the steered device or Spotify App Remote plays, so MainActivity shows the MiniPlayer & Full Player
+    val steeredSongId: kotlinx.coroutines.flow.Flow<String?> =
+        combine(steerTarget, steerNow, spotifyState) { target, now, spotify ->
+            when {
+                target != null -> now?.song?.id
+                spotify.first -> spotify.second?.song?.id
+                else -> null
+            }
+        }.distinctUntilChanged()
 
     private fun spotifyActive(): Boolean = steerTarget.value == null && spotifyRemote.isActive.value
 
@@ -596,6 +602,9 @@ class PlayerConnection(
         }
     }
 
+    @Volatile private var lastSpotifyLyricsSongId: String? = null
+    private var spotifyLyricsJob: Job? = null
+
     private fun followSpotify(active: Boolean, snap: SpotifyPlaybackSnapshot?) {
         if (steerTarget.value != null) return
         if (!active) {
@@ -619,6 +628,34 @@ class PlayerConnection(
         canSkipNext.value = snap.canSkipNext
         queueSnapshot.value = spotifyQueue(snap)
         progressNudge.tryEmit(Unit)
+
+        val currentMeta = snap.song
+        if (currentMeta != null && currentMeta.id != lastSpotifyLyricsSongId) {
+            lastSpotifyLyricsSongId = currentMeta.id
+            spotifyLyricsJob?.cancel()
+            spotifyLyricsJob = scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    val existing = database.lyrics(currentMeta.id).first()?.takeIf { it.stillStands() }
+                    if (existing == null) {
+                        val helper = dagger.hilt.android.EntryPointAccessors
+                            .fromApplication(context.applicationContext, com.mochyy.mochymusic.di.LyricsHelperEntryPoint::class.java)
+                            .lyricsHelper()
+                        val found = helper.getLyrics(currentMeta)
+                        if (found.provider != com.mochyy.mochymusic.lyrics.LyricsHelper.NoConnectionProvider) {
+                            database.query {
+                                upsert(
+                                    com.mochyy.mochymusic.db.entities.LyricsEntity.fromLookup(
+                                        currentMeta.id,
+                                        found.lyrics,
+                                        found.provider,
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun spotifyQueue(snap: SpotifyPlaybackSnapshot): com.mochyy.mochymusic.ui.player.models.QueueState {

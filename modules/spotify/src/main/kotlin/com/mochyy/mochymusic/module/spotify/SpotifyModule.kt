@@ -57,7 +57,7 @@ class SpotifyModule : ServiceIntegrationModule, ModuleIdentity {
         description = "Spotify Home, Search, Radio/Algorithm, Library Sync, Canvas, and Spotify Premium Playback",
     )
 
-    override val adds: Set<ModuleFeature> = setOf(ModuleFeature.Integration)
+    override val adds: Set<ModuleFeature> = setOf(ModuleFeature.Integration, ModuleFeature.AudioSource)
 
     override val category: String = "integrations"
 
@@ -427,13 +427,29 @@ class SpotifyModule : ServiceIntegrationModule, ModuleIdentity {
         if (trimmed.isBlank()) return IntegrationSearchResult()
         ensureToken() ?: return IntegrationSearchResult()
         val market = candidateMarkets().firstOrNull() ?: "US"
-        val lim = limit.coerceIn(1, 25)
+        // Spotify 2026 Development Mode enforces max limit=10 on /v1/search; paginate offset=10 when more are requested
+        val firstLim = limit.coerceIn(1, 10)
         val obj = webApiGetJson(
-            "$ApiBase/search?q=${enc(trimmed)}&type=track,album,artist,playlist&limit=$lim&market=$market"
+            "$ApiBase/search?q=${enc(trimmed)}&type=track,album,artist,playlist&limit=$firstLim&market=$market"
+        ) ?: webApiGetJson(
+            "$ApiBase/search?q=${enc(trimmed)}&type=track,album,artist,playlist&limit=$firstLim"
         ) ?: return IntegrationSearchResult()
 
         val tracks = (obj.path("tracks", "items") as? JsonArray).orEmpty()
             .mapNotNull { (it as? JsonObject)?.let(::parseWebApiTrack) }
+            .toMutableList()
+
+        if (limit > 10 && tracks.size == firstLim) {
+            val secondLim = (limit - 10).coerceIn(1, 10)
+            val page2 = webApiGetJson(
+                "$ApiBase/search?q=${enc(trimmed)}&type=track&limit=$secondLim&offset=10&market=$market"
+            ) ?: webApiGetJson(
+                "$ApiBase/search?q=${enc(trimmed)}&type=track&limit=$secondLim&offset=10"
+            )
+            (page2?.path("tracks", "items") as? JsonArray).orEmpty()
+                .mapNotNull { (it as? JsonObject)?.let(::parseWebApiTrack) }
+                .forEach { t -> if (tracks.none { it.id == t.id }) tracks += t }
+        }
 
         val albums = (obj.path("albums", "items") as? JsonArray).orEmpty()
             .mapNotNull { elem ->
@@ -708,10 +724,11 @@ class SpotifyModule : ServiceIntegrationModule, ModuleIdentity {
                 .forEach { discoveredGenres += it }
         }
 
-        // Discover related tracks by genre or artist search
+        // Discover related tracks by genre or artist search (limit<=10 for Spotify 2026 Dev Mode)
         for (genre in discoveredGenres.take(2)) {
             if (collected.size >= lim) break
-            val res = webApiGetJson("$ApiBase/search?q=${enc("genre:\"$genre\"")}&type=track&limit=12&market=$market")
+            val res = webApiGetJson("$ApiBase/search?q=${enc("genre:\"$genre\"")}&type=track&limit=10&market=$market")
+                ?: webApiGetJson("$ApiBase/search?q=${enc("genre:\"$genre\"")}&type=track&limit=10")
             (res?.path("tracks", "items") as? JsonArray).orEmpty()
                 .mapNotNull { (it as? JsonObject)?.let(::parseWebApiTrack) }
                 .shuffled()
@@ -721,7 +738,8 @@ class SpotifyModule : ServiceIntegrationModule, ModuleIdentity {
         if (collected.size < lim) {
             for (artistName in resolvedArtistNames.take(2)) {
                 if (collected.size >= lim) break
-                val res = webApiGetJson("$ApiBase/search?q=${enc(artistName)}&type=track&limit=12&market=$market")
+                val res = webApiGetJson("$ApiBase/search?q=${enc(artistName)}&type=track&limit=10&market=$market")
+                    ?: webApiGetJson("$ApiBase/search?q=${enc(artistName)}&type=track&limit=10")
                 (res?.path("tracks", "items") as? JsonArray).orEmpty()
                     .mapNotNull { (it as? JsonObject)?.let(::parseWebApiTrack) }
                     .forEach(::addTrack)
@@ -741,32 +759,41 @@ class SpotifyModule : ServiceIntegrationModule, ModuleIdentity {
 
     override suspend fun setTrackLiked(trackId: String, liked: Boolean): Boolean {
         val id = extractTrackId(trackId) ?: return false
-        val res = webApiWrite(
-            url = "$ApiBase/me/tracks?ids=${enc(id)}",
-            method = if (liked) "PUT" else "DELETE",
+        val method = if (liked) "PUT" else "DELETE"
+        val res = webApiWrite(url = "$ApiBase/me/tracks?ids=${enc(id)}", method = method)
+        if (res?.ok == true) return true
+        // Spotify 2026 Development Mode fallback: generic /v1/me/library URI endpoint
+        val libRes = webApiWrite(
+            url = "$ApiBase/me/library?uris=${enc("spotify:track:$id")}",
+            method = method,
         )
-        return res?.ok == true
+        return libRes?.ok == true
     }
 
     override suspend fun createServicePlaylist(name: String, description: String?): IntegrationPlaylist? {
         ensureToken() ?: return null
-        val me = webApiGetJson("$ApiBase/me") ?: return null
-        val userId = me.str("id") ?: return null
         val body = buildJsonObject {
             put("name", name)
             if (!description.isNullOrBlank()) put("description", description)
             put("public", false)
         }.toString().toByteArray()
-        val res = webApiWrite("$ApiBase/users/${enc(userId)}/playlists", "POST", body) ?: return null
+        // Spotify 2026 Development Mode uses POST /v1/me/playlists
+        val res = webApiWrite("$ApiBase/me/playlists", "POST", body)?.takeIf { it.ok }
+            ?: run {
+                val me = webApiGetJson("$ApiBase/me") ?: return null
+                val userId = me.str("id") ?: return null
+                webApiWrite("$ApiBase/users/${enc(userId)}/playlists", "POST", body)
+            } ?: return null
         if (!res.ok) return null
         val p = parseObj(res.text) ?: return null
         val id = p.str("id") ?: return null
+        val owner = p.obj("owner")
         return IntegrationPlaylist(
             id = id,
             name = p.str("name") ?: name,
             description = p.str("description"),
             trackCount = 0,
-            ownerName = me.str("display_name") ?: userId,
+            ownerName = owner?.str("display_name") ?: owner?.str("id"),
             shareUrl = p.obj("external_urls")?.str("spotify") ?: shareUrlFor("playlist", id),
             isEditable = true,
         )
