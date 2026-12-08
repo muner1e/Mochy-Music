@@ -120,10 +120,13 @@
 -keep class com.mochyy.mochymusic.models.PersistQueue { *; }
 
 ## Spotify App Remote SDK & Gson
--keep class com.spotify.protocol.types.** { *; }
+-keep class com.spotify.protocol.** { *; }
 -keep class com.spotify.android.appremote.** { *; }
--keepattributes Signature, InnerClasses, EnclosingMethod
+-keepattributes Signature, InnerClasses, EnclosingMethod, RuntimeVisibleAnnotations, AnnotationDefault
 -keep class com.google.gson.** { *; }
+-dontwarn com.spotify.base.annotations.**
+-dontwarn com.google.errorprone.annotations.**
+-dontwarn javax.annotation.**
 -dontwarn com.fasterxml.jackson.**
 -keep class com.mochyy.mochymusic.models.PersistPlayerState { *; }
 -keep class com.mochyy.mochymusic.models.QueueData { *; }

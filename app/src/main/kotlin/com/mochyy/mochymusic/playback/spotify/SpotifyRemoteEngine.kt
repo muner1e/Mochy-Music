@@ -139,6 +139,13 @@ class SpotifyRemoteEngine @Inject constructor(
     @Volatile
     private var currentQueueTitle: String? = "Spotify"
 
+    init {
+        // Silently re-attach to the official Spotify app on startup if Spotify base mode was left enabled
+        if (_enabled.value && _clientId.value.isNotBlank() && isSpotifyInstalled()) {
+            connect(showAuthView = false)
+        }
+    }
+
     fun isSpotifyInstalled(): Boolean = runCatching {
         SpotifyAppRemote.isSpotifyInstalled(context)
     }.getOrDefault(false)
@@ -354,7 +361,10 @@ class SpotifyRemoteEngine @Inject constructor(
                 return@launch
             }
             if (picked.localUri != null) {
-                // Local audio file: let Mochy play it directly
+                // Local audio file: fall back to Mochy's native ExoPlayer
+                withContext(Dispatchers.Main) {
+                    LinkPlayer.connection?.service?.playQueue(queue)
+                }
                 return@launch
             }
 
