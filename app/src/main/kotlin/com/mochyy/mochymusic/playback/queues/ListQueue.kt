@@ -21,7 +21,12 @@ class ListQueue(
 
     override val firstSongId: String? get() = items.getOrNull(startIndex)?.mediaId
 
-    override suspend fun getInitialStatus() = Queue.Status(title, items, startIndex, position)
+    override suspend fun getInitialStatus() = Queue.Status(
+        title,
+        if (startShuffled) items.shuffled() else items,
+        if (startShuffled) 0 else startIndex,
+        position,
+    )
 
     override fun hasNextPage(): Boolean = false
 

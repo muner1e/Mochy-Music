@@ -681,7 +681,7 @@ fun LocalPlaylistScreen(
                                 play(songs)
                             }
                         },
-                        onShuffleClick = { play(songs.shuffled(), shuffled = true) },
+                        onShuffleClick = { play(songs, shuffled = true) },
                         isSaved = if (savedRemote) currentPlaylist.playlist.bookmarkedAt != null else null,
                         onSaveClick = {
                             database.query { update(currentPlaylist.playlist.toggleLike()) }

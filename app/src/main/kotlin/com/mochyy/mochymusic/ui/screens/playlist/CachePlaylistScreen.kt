@@ -137,8 +137,14 @@ fun CachePlaylistScreen(
 
     fun play(startIndex: Int = 0, shuffled: Boolean = false) {
         if (sortedSongs.isEmpty()) return
-        val list = if (shuffled) sortedSongs.shuffled() else sortedSongs
-        playerConnection.playQueue(ListQueue(title = title, items = list.map { it.toMediaItem() }, startIndex = startIndex))
+        playerConnection.playQueue(
+            ListQueue(
+                title = title,
+                items = sortedSongs.map { it.toMediaItem() },
+                startIndex = startIndex,
+                startShuffled = shuffled,
+            )
+        )
     }
 
     GeneratedPlaylistPage(

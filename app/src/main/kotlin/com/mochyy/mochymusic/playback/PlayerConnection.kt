@@ -851,8 +851,10 @@ class PlayerConnection(
         if (spotifyActive()) {
             val snap = spotifyRemote.snapshot.value ?: return
             val all = listOfNotNull(snap.song) + snap.upNext
-            val target = all.withIndex().firstOrNull { (idx, item) -> "spotify:$idx:${item.id}".hashCode() == uid }?.value
-            if (target != null) spotifyRemote.playTrackDirect(target)
+            val matchedIdx = all.withIndex().firstOrNull { (idx, item) -> "spotify:$idx:${item.id}".hashCode() == uid }?.index
+            if (matchedIdx != null && matchedIdx > 0) {
+                spotifyRemote.playAtQueueOffset(matchedIdx)
+            }
             return
         }
         if (mediaIndexOf(uid) == C.INDEX_UNSET) return
@@ -890,6 +892,15 @@ class PlayerConnection(
     /** Takes a song out of wherever it is in the queue and puts it next, as one the user queued. */
     fun playQueueItemNext(uid: Int) {
         if (steering() != null) return
+        if (spotifyActive()) {
+            val snap = spotifyRemote.snapshot.value ?: return
+            val all = listOfNotNull(snap.song) + snap.upNext
+            val matchedIdx = all.withIndex().firstOrNull { (idx, item) -> "spotify:$idx:${item.id}".hashCode() == uid }?.index
+            if (matchedIdx != null && matchedIdx > 1) {
+                spotifyRemote.moveQueueOffsetNext(matchedIdx)
+            }
+            return
+        }
         val index = mediaIndexOf(uid)
         if (index == C.INDEX_UNSET || index == player.currentMediaItemIndex) return
         try {
@@ -907,6 +918,18 @@ class PlayerConnection(
         steering()?.let { steer ->
             // the playing song stays, the same as on this phone's own queue
             steer.remove(uids.mapNotNull(::steeredIndexOf).filter { it != steerNow.value?.index })
+            return
+        }
+        if (spotifyActive()) {
+            val snap = spotifyRemote.snapshot.value ?: return
+            val all = listOfNotNull(snap.song) + snap.upNext
+            val wanted = uids.toHashSet()
+            val offsets = all.withIndex()
+                .filter { (idx, item) -> idx > 0 && "spotify:$idx:${item.id}".hashCode() in wanted }
+                .map { it.index }
+            if (offsets.isNotEmpty()) {
+                spotifyRemote.removeQueueOffsets(offsets)
+            }
             return
         }
         val wanted = uids.toHashSet()
