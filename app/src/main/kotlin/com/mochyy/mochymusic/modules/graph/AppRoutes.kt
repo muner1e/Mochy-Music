@@ -29,9 +29,9 @@ object AppRoutes {
     /** the quality [id] saves downloads at when someone picked one on its download quality node */
     fun downloadPick(id: String): String? = _plan.value.downloadPicks[id]
 
-    /** whether a stack row can answer right now: the catalog once a pack has one, a service once it's signed in */
+    /** whether a stack row can answer right now: Spotify once signed in, Local always; YouTube catalog disabled */
     fun usable(id: String): Boolean = when (id) {
-        SlotItems.Catalog -> CatalogBackend.isAvailable.value
+        SlotItems.Catalog -> false
         SlotItems.Local -> true
         else -> ServiceIntegrationBackend.isSignedIn(id)
     }
@@ -61,8 +61,8 @@ object AppRoutes {
     /** link sources in order; a service only has to be installed, since matching a song needs no account */
     fun shareSources(): List<String> {
         val plan = _plan.value
-        if (!plan.compiled) return listOf(SlotItems.Catalog)
-        return plan.active(Slot.Share).filter { it == SlotItems.Catalog || ServiceIntegrationBackend.isInstalled(it) }
+        if (!plan.compiled) return listOf(com.mochyy.mochymusic.module.ServiceIds.SPOTIFY)
+        return plan.active(Slot.Share).filter { it != SlotItems.Catalog && ServiceIntegrationBackend.isInstalled(it) }
     }
 
     /** the accounts that sync: in sync to and signed in */
@@ -75,9 +75,9 @@ object AppRoutes {
     fun isService(id: String): Boolean = id != SlotItems.Catalog && id != SlotItems.Local
 
     private val Defaults = mapOf(
-        Slot.Search to listOf(com.mochyy.mochymusic.module.ServiceIds.SPOTIFY, SlotItems.Catalog),
-        Slot.Home to listOf(com.mochyy.mochymusic.module.ServiceIds.SPOTIFY, SlotItems.Catalog),
-        Slot.Queue to listOf(com.mochyy.mochymusic.module.ServiceIds.SPOTIFY, SlotItems.Catalog, SlotItems.Local),
-        Slot.Share to listOf(com.mochyy.mochymusic.module.ServiceIds.SPOTIFY, SlotItems.Catalog),
+        Slot.Search to listOf(com.mochyy.mochymusic.module.ServiceIds.SPOTIFY),
+        Slot.Home to listOf(com.mochyy.mochymusic.module.ServiceIds.SPOTIFY),
+        Slot.Queue to listOf(com.mochyy.mochymusic.module.ServiceIds.SPOTIFY, SlotItems.Local),
+        Slot.Share to listOf(com.mochyy.mochymusic.module.ServiceIds.SPOTIFY),
     )
 }

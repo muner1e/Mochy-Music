@@ -60,6 +60,7 @@ constructor(
                     } else {
                         val activeService = if (!com.mochyy.mochymusic.utils.OfflineMode.isOn) {
                             ServiceHomeProvider.activeSearchModule()
+                                ?: com.mochyy.mochymusic.backend.ServiceIntegrationBackend.module(ServiceIds.SPOTIFY)
                         } else null
 
                         if (activeService != null) {

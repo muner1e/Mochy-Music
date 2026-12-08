@@ -22,6 +22,7 @@ import com.mochyy.mochymusic.constants.SpotifySyncLikesKey
 import com.mochyy.mochymusic.constants.SpotifySyncPlaylistsKey
 import com.mochyy.mochymusic.db.MusicDatabase
 import com.mochyy.mochymusic.db.entities.Event
+import com.mochyy.mochymusic.db.entities.ImportedPlaylist
 import com.mochyy.mochymusic.db.entities.PlaylistEntity
 import com.mochyy.mochymusic.db.entities.PlaylistSongMap
 import com.mochyy.mochymusic.db.entities.SongEntity
@@ -548,7 +549,32 @@ class ServiceSyncEngine @Inject constructor(
 
         targets.forEachIndexed { idx, remote ->
             val imp = existingImported[remote.id]
-            val existingLocal = imp?.let { database.playlist(it.playlistId).first() }
+            var existingLocal = imp?.let { database.playlist(it.playlistId).first() }
+
+            // Deduplicate & match existing playlists by name for Spotify (cleans up duplicates from earlier syncs)
+            if (serviceId == ServiceIds.SPOTIFY) {
+                val allNamed = database.playlistsByNameAsc().first()
+                    .filter { it.playlist.name.equals(remote.name, ignoreCase = true) }
+                if (existingLocal == null && allNamed.isNotEmpty()) {
+                    existingLocal = allNamed.maxByOrNull { it.songCount } ?: allNamed.first()
+                }
+                if (existingLocal != null && allNamed.size > 1) {
+                    val keepId = existingLocal.id
+                    val dupes = allNamed.filter { it.id != keepId }
+                    if (dupes.isNotEmpty()) {
+                        database.withTransaction {
+                            dupes.forEach { dup ->
+                                val dupImp = getImportedPlaylist(dup.id)
+                                if (dupImp == null || dupImp.remoteId == null || dupImp.remoteId == remote.id) {
+                                    deleteImportedPlaylist(dup.id)
+                                    delete(dup.playlist)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             val isNewPlaylist = existingLocal == null
 
             updateStatus(serviceId) {
@@ -557,17 +583,42 @@ class ServiceSyncEngine @Inject constructor(
             val rawTracks = mod.playlistTracks(remote)
             if (rawTracks.isEmpty() && isNewPlaylist) return@forEachIndexed
             val importedTracks = rawTracks.map { it.toImportedTrack() }
+            val now = LocalDateTime.now()
 
             val localPlaylistId = if (existingLocal != null) {
-                // Repair previously auto-synced Spotify playlists that were saved without bookmarkedAt (hidden from Library)
-                if (existingLocal.playlist.bookmarkedAt == null || (existingLocal.playlist.thumbnailUrl == null && remote.artworkUrl != null)) {
+                // Repair previously auto-synced Spotify playlists that were saved without bookmarkedAt or ImportedPlaylist link
+                val needsMetaUpdate = existingLocal.playlist.bookmarkedAt == null ||
+                    (existingLocal.playlist.thumbnailUrl == null && remote.artworkUrl != null)
+                val existingImp = database.getImportedPlaylist(existingLocal.id)
+                val needsImportRow = existingImp == null || existingImp.remoteId != remote.id
+                if (needsMetaUpdate || needsImportRow) {
                     database.withTransaction {
-                        update(
-                            existingLocal.playlist.copy(
-                                bookmarkedAt = existingLocal.playlist.bookmarkedAt ?: LocalDateTime.now(),
-                                thumbnailUrl = existingLocal.playlist.thumbnailUrl ?: remote.artworkUrl,
+                        if (needsMetaUpdate) {
+                            update(
+                                existingLocal.playlist.copy(
+                                    bookmarkedAt = existingLocal.playlist.bookmarkedAt ?: now,
+                                    thumbnailUrl = existingLocal.playlist.thumbnailUrl ?: remote.artworkUrl,
+                                )
                             )
-                        )
+                        }
+                        if (needsImportRow) {
+                            if (existingImp != null) {
+                                deleteImportedPlaylistRow(existingLocal.id)
+                            }
+                            insert(
+                                ImportedPlaylist(
+                                    playlistId = existingLocal.id,
+                                    source = source.key,
+                                    sessionId = null,
+                                    importedAt = now,
+                                    remoteId = remote.id,
+                                    remoteUrl = remote.shareUrl,
+                                    lastSyncedAt = now,
+                                    authorName = remote.ownerName,
+                                    authorUrl = remote.ownerUrl,
+                                )
+                            )
+                        }
                     }
                     updatedCount++
                 }
@@ -578,11 +629,26 @@ class ServiceSyncEngine @Inject constructor(
                     thumbnailUrl = remote.artworkUrl,
                     description = remote.description,
                     isEditable = remote.isEditable,
-                    bookmarkedAt = LocalDateTime.now(),
+                    bookmarkedAt = now,
                     isAutoSync = true,
                     remoteSongCount = remote.trackCount ?: rawTracks.size,
                 )
-                database.withTransaction { insert(created) }
+                database.withTransaction {
+                    insert(created)
+                    insert(
+                        ImportedPlaylist(
+                            playlistId = created.id,
+                            source = source.key,
+                            sessionId = null,
+                            importedAt = now,
+                            remoteId = remote.id,
+                            remoteUrl = remote.shareUrl,
+                            lastSyncedAt = now,
+                            authorName = remote.ownerName,
+                            authorUrl = remote.ownerUrl,
+                        )
+                    )
+                }
                 created.id
             }
 

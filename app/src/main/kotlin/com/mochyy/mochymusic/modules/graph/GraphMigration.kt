@@ -22,12 +22,11 @@ object GraphMigration {
         fun present(slot: Slot) = installed[slot].orEmpty()
         fun catalogIn(slot: Slot) = listOf(SlotItems.Catalog).filter { it in present(slot) }
 
-        // Spotify is the primary provider for Home, Search, Queue, Share, Sync, Import and Accounts; catalog stays behind as fallback
+        // Spotify-only default stacks (YouTube catalog omitted)
         fun spotifyFirst(slot: Slot, extra: List<String> = emptyList()): List<String> {
-            val available = present(slot)
+            val available = present(slot).filterNot { it == SlotItems.Catalog }
             val ordered = buildList {
                 if (ServiceIds.SPOTIFY in available) add(ServiceIds.SPOTIFY)
-                addAll(catalogIn(slot))
                 addAll(extra)
                 addAll(available)
             }

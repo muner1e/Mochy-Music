@@ -11,7 +11,6 @@ import com.mochyy.mochymusic.lyrics.LyricsProviderRegistry
 import com.mochyy.mochymusic.lyrics.ModuleLyricsProvider
 import com.mochyy.mochymusic.lyrics.PackLyricsProvider
 import com.mochyy.mochymusic.module.CanvasModule
-import com.mochyy.mochymusic.module.CatalogModule
 import com.mochyy.mochymusic.module.CoverModule
 import com.mochyy.mochymusic.module.ExtendedMetadataModule
 import com.mochyy.mochymusic.module.LyricsModule
@@ -26,7 +25,8 @@ object RoutePublisher {
 
     fun publish(list: List<ModuleEntry>, plan: RoutePlan) {
         val active = list.filter { it.active }
-        CatalogBackend.setActive(activeCatalog(active, plan))
+        // YouTube Music catalog is disabled in this Spotify-first fork; only Spotify and local files are used
+        CatalogBackend.setActive(null)
         publishLyrics(active, plan)
         CoverBackend.setProviders(
             plan.arrange(Slot.Covers, active.filter { SlotCandidates.isCover(it.module) }) { it.id }.mapNotNull { it.module as? CoverModule },
@@ -48,19 +48,6 @@ object RoutePublisher {
         ModuleMetadata.sources = info.filter { it.adds(ModuleFeature.Metadata) }.mapNotNull { it.module as? MetadataModule }
         // an integration that's switched off can't sync, search or show up anywhere; its page finds it through the registry to sign in
         ServiceIntegrationBackend.setModules(list.filter { it.enabled }.mapNotNull { SlotCandidates.integration(it.module) })
-    }
-
-    // the catalog stays loaded while anything that leans on it is plugged in, so album and artist pages keep working
-    private fun activeCatalog(active: List<ModuleEntry>, plan: RoutePlan): CatalogModule? {
-        val needed = listOf(Slot.Search, Slot.Home, Slot.Queue, Slot.Stream, Slot.Download, Slot.Accounts).any(plan::isLive)
-        if (!needed) return null
-        return active.firstNotNullOfOrNull { entry ->
-            when (val m = entry.module) {
-                is BridgedModule -> m.takeIf { it.supportsCatalog }
-                is CatalogModule -> m
-                else -> null
-            }
-        }
     }
 
     // the artist page's parts: banner, motion, logo and bio from the artist node's stack, photos and album notes from their own

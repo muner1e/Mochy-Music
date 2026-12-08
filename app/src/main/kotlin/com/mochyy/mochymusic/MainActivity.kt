@@ -366,6 +366,8 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        // Start MusicService while MainActivity is in foreground so Android reliably calls onTaskRemoved when swiped closed
+        runCatching { startService(Intent(this, MusicService::class.java)) }
         bindService(
             Intent(this, MusicService::class.java),
             serviceConnection,
@@ -390,6 +392,14 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
         systemScaleObserver?.let { contentResolver.unregisterContentObserver(it) }
         systemScaleObserver = null
+        if (isFinishing && !isChangingConfigurations) {
+            runCatching {
+                dagger.hilt.android.EntryPointAccessors
+                    .fromApplication(applicationContext, com.mochyy.mochymusic.playback.spotify.SpotifyRemoteEntryPoint::class.java)
+                    .spotifyRemoteEngine()
+                    .pauseAndDisconnect()
+            }
+        }
         if (dataStore.get(StopMusicOnTaskClearKey, false) &&
             playerConnection?.isPlaying?.value == true &&
             isFinishing

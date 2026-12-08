@@ -79,10 +79,13 @@ constructor(
     var serviceBusyTrackKey by mutableStateOf<String?>(null)
         private set
 
-    /** every source search can switch between, from the app graph's search stack, the first one being where it opens */
-    val sources: List<Pair<String, String>> = AppRoutes.searchSources().map { id -> id to sourceName(id) }
+    /** Spotify is the sole online search source (YouTube Music disabled) */
+    val sources: List<Pair<String, String>> = AppRoutes.searchSources()
+        .filter { it != SlotItems.Catalog }
+        .ifEmpty { listOf(ServiceIds.SPOTIFY) }
+        .map { id -> id to sourceName(id) }
 
-    var selectedSource by mutableStateOf(sources.firstOrNull()?.first ?: SlotItems.Catalog)
+    var selectedSource by mutableStateOf(sources.firstOrNull()?.first ?: ServiceIds.SPOTIFY)
         private set
 
     private var searchJob: Job? = null

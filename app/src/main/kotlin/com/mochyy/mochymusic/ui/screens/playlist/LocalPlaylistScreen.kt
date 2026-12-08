@@ -459,8 +459,9 @@ fun LocalPlaylistScreen(
                 title = current.playlist.name,
                 items = items.map { it.song.toMediaItem() },
                 startIndex = startIndex,
-                playlistId = if (shuffled) null else current.id,
+                playlistId = current.id,
                 disableShuffle = !shuffled && current.playlist.mixItEnabled,
+                startShuffled = shuffled,
             )
         )
         database.query { insert(PlaylistEvent(playlistId = current.id, timestamp = LocalDateTime.now())) }

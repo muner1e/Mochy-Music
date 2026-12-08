@@ -70,16 +70,23 @@ class AppGraphStore @Inject constructor(
     fun placeNew(installed: Map<Slot, Set<String>>) = synchronized(this) {
         val current = _graph.value ?: return@synchronized
         var next = GraphCompiler.placeNew(current, installed)
-        if (!prefs.getBoolean(SpotifyFirstMigratedKey, false)) {
+        if (!prefs.getBoolean(SpotifyOnlyMigratedKey, false)) {
             val spotifyId = com.mochyy.mochymusic.module.ServiceIds.SPOTIFY
             val primarySlots = listOf(Slot.Home, Slot.Search, Slot.Queue, Slot.Share, Slot.Sync, Slot.Import, Slot.Accounts)
             for (slot in primarySlots) {
-                if (spotifyId in installed[slot].orEmpty()) {
-                    val promoted = (listOf(spotifyId) + next.stack(slot)).distinct()
-                    next = next.withStack(slot, promoted)
+                val cleaned = next.stack(slot).filterNot { it == SlotItems.Catalog }
+                val promoted = if (spotifyId in installed[slot].orEmpty()) {
+                    (listOf(spotifyId) + cleaned).distinct()
+                } else {
+                    cleaned
                 }
+                next = next.withStack(slot, promoted)
             }
-            prefs.edit { putBoolean(SpotifyFirstMigratedKey, true) }
+            next = GraphCompiler.forget(next, SlotItems.Catalog)
+            prefs.edit {
+                putBoolean(SpotifyFirstMigratedKey, true)
+                putBoolean(SpotifyOnlyMigratedKey, true)
+            }
         }
         if (next != current) save(next)
     }
@@ -145,6 +152,7 @@ class AppGraphStore @Inject constructor(
         const val LayoutKey = "app_graph_layout"
         const val TemplatesKey = "app_graph_templates"
         const val SpotifyFirstMigratedKey = "spotify_first_graph_v1"
+        const val SpotifyOnlyMigratedKey = "spotify_only_graph_v2"
         const val UndoSteps = 20
     }
 }

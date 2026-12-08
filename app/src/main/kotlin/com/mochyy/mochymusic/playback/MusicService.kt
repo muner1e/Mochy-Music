@@ -5060,6 +5060,12 @@ class MusicService :
     }
 
     override fun onDestroy() {
+        runCatching {
+            dagger.hilt.android.EntryPointAccessors
+                .fromApplication(applicationContext, com.mochyy.mochymusic.playback.spotify.SpotifyRemoteEntryPoint::class.java)
+                .spotifyRemoteEngine()
+                .pauseAndDisconnect()
+        }
         isRunning = false
         androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle.removeObserver(appLifecycleObserver)
         if (screenReceiverRegistered) {
@@ -5149,9 +5155,10 @@ class MusicService :
         }
         if (dataStore.get(StopPlaybackOnTaskRemovedKey, false)) {
             player.stop()
-            stopSelf()
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ stopSelf() }, 900L)
         } else if (!player.isPlaying) {
             floatingLyrics?.dismissFromTaskRemoval()
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ stopSelf() }, 900L)
         }
         super.onTaskRemoved(rootIntent)
     }
