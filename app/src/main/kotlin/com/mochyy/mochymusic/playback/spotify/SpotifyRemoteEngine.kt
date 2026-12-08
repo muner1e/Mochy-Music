@@ -254,13 +254,14 @@ class SpotifyRemoteEngine @Inject constructor(
 
     private fun subscribeToPlayerState(remote: SpotifyAppRemote) {
         runCatching { playerStateSub?.cancel() }
-        playerStateSub = remote.playerApi.subscribeToPlayerState()
-            .setEventCallback { state ->
-                onPlayerState(state)
-            }
-            .setErrorCallback { error ->
-                Timber.tag(TAG).w(error, "Spotify player state subscription error")
-            }
+        val subscription = remote.playerApi.subscribeToPlayerState()
+        subscription.setEventCallback { state ->
+            onPlayerState(state)
+        }
+        subscription.setErrorCallback { error ->
+            Timber.tag(TAG).w(error, "Spotify player state subscription error")
+        }
+        playerStateSub = subscription
     }
 
     private fun onPlayerState(state: PlayerState) {
