@@ -4,8 +4,13 @@
 
 package com.mochyy.mochymusic.ui.screens.settings
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
+import android.content.ContextWrapper
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -72,12 +77,33 @@ private val SubtleText = Color(0xFF9A9AA0)
 @Composable
 fun SpotifyBaseSettingsScreen(navController: NavController) {
     val context = LocalContext.current
+    val activity = remember(context) { context.findActivity() }
     val engine = remember(context) {
         EntryPointAccessors
             .fromApplication(context.applicationContext, SpotifyRemoteEntryPoint::class.java)
             .spotifyRemoteEngine()
     }
     val syncEngine = remember(context) { ServiceSyncEngine.from(context) }
+
+    val authLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        engine.handleAuthorizationResult(result.resultCode, result.data, hostActivity = activity)
+    }
+
+    fun authorizeAndConnect(forceDialog: Boolean = false) {
+        engine.setClientId(clientIdInput)
+        engine.setRedirectUri(redirectUriInput)
+        val act = activity
+        if (act == null) {
+            engine.connect(showAuthView = true)
+            return
+        }
+        val intent = engine.createAuthorizationIntent(act, forceDialog = forceDialog)
+        if (intent != null) {
+            authLauncher.launch(intent)
+        }
+    }
 
     val enabled by engine.enabled.collectAsState()
     val connectionState by engine.connectionState.collectAsState()
@@ -187,7 +213,20 @@ fun SpotifyBaseSettingsScreen(navController: NavController) {
                 Spacer(Modifier.width(12.dp))
                 AppSwitch(
                     checked = enabled,
-                    onCheckedChange = { engine.setEnabled(it) },
+                    onCheckedChange = { turnOn ->
+                        if (turnOn) {
+                            engine.setClientId(clientIdInput)
+                            engine.setRedirectUri(redirectUriInput)
+                            if (connectionState is SpotifyConnectionState.Connected) {
+                                engine.setEnabled(true, hostActivity = activity)
+                            } else {
+                                engine.setEnabled(true, hostActivity = null)
+                                authorizeAndConnect(forceDialog = false)
+                            }
+                        } else {
+                            engine.setEnabled(false)
+                        }
+                    },
                 )
             }
 
@@ -232,9 +271,7 @@ fun SpotifyBaseSettingsScreen(navController: NavController) {
             ) {
                 Button(
                     onClick = {
-                        engine.setClientId(clientIdInput)
-                        engine.setRedirectUri(redirectUriInput)
-                        engine.connect(showAuthView = true)
+                        authorizeAndConnect(forceDialog = connectionState is SpotifyConnectionState.Error)
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = SpotifyGreen,
@@ -243,7 +280,7 @@ fun SpotifyBaseSettingsScreen(navController: NavController) {
                     modifier = Modifier.weight(1f),
                 ) {
                     Text(
-                        text = if (connectionState is SpotifyConnectionState.Connected) "Reconectar" else "Conectar",
+                        text = if (connectionState is SpotifyConnectionState.Connected) "Reconectar" else "Autorizar y conectar",
                         fontFamily = InterFontFamily,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -446,4 +483,10 @@ private fun CopyInfoRow(label: String, value: String, onCopy: () -> Unit) {
             color = Color.White,
         )
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

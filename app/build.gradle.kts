@@ -40,13 +40,15 @@ extensions.configure<ApplicationExtension> {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
 
-        // Spotify App Remote SDK config (can also be overridden at runtime in Settings -> Spotify)
+        // Spotify App Remote / Auth SDK config (can also be overridden at runtime in Settings -> Spotify)
         val spotifyClientId = localProperties.getProperty("SPOTIFY_CLIENT_ID") ?: System.getenv("SPOTIFY_CLIENT_ID") ?: ""
         val spotifyRedirectUri = localProperties.getProperty("SPOTIFY_REDIRECT_URI")
             ?: System.getenv("SPOTIFY_REDIRECT_URI")?.takeIf { it.isNotBlank() }
             ?: "mochyspotify://callback"
         buildConfigField("String", "SPOTIFY_CLIENT_ID", "\"$spotifyClientId\"")
         buildConfigField("String", "SPOTIFY_REDIRECT_URI", "\"$spotifyRedirectUri\"")
+        manifestPlaceholders["redirectSchemeName"] = spotifyRedirectUri.substringBefore("://", "mochyspotify")
+        manifestPlaceholders["redirectHostName"] = spotifyRedirectUri.substringAfter("://", "callback").substringBefore("/")
 
         // LastFM API keys from local.properties locally, GitHub Secrets on CI. never commit them
         val lastFmKey = localProperties.getProperty("LASTFM_API_KEY") ?: System.getenv("LASTFM_API_KEY") ?: ""
@@ -489,8 +491,10 @@ dependencies {
     implementation(project(":modules:spotify"))
     implementation(project(":modules:bridge"))
 
-    // Official Spotify App Remote SDK (controls official Spotify app on-device for Premium audio)
+    // Official Spotify App Remote & Auth SDKs (authorizes & controls official Spotify app on-device for Premium audio)
     implementation(files("libs/spotify-app-remote-release-0.8.0.aar"))
+    implementation(files("libs/spotify-auth-release-2.1.0.aar"))
+    implementation("androidx.browser:browser:1.8.0")
     implementation("com.google.code.gson:gson:2.11.0")
 
 

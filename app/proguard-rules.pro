@@ -119,9 +119,10 @@
 # Keep queue-related classes to prevent serialization issues in release builds
 -keep class com.mochyy.mochymusic.models.PersistQueue { *; }
 
-## Spotify App Remote SDK & Gson
+## Spotify App Remote & Auth SDKs + Gson
 -keep class com.spotify.protocol.** { *; }
 -keep class com.spotify.android.appremote.** { *; }
+-keep class com.spotify.sdk.android.auth.** { *; }
 -keepattributes Signature, InnerClasses, EnclosingMethod, RuntimeVisibleAnnotations, AnnotationDefault
 -keep class com.google.gson.** { *; }
 -dontwarn com.spotify.base.annotations.**

@@ -4,7 +4,9 @@
 
 package com.mochyy.mochymusic.playback.spotify
 
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
@@ -24,10 +26,14 @@ import com.mochyy.mochymusic.ui.component.TopToaster
 import com.spotify.android.appremote.api.ConnectionParams
 import com.spotify.android.appremote.api.Connector
 import com.spotify.android.appremote.api.SpotifyAppRemote
+import com.spotify.android.appremote.api.error.UserNotAuthorizedException
 import com.spotify.protocol.client.Subscription
 import com.spotify.protocol.types.PlayerState
 import com.spotify.protocol.types.Repeat
 import com.spotify.protocol.types.Track
+import com.spotify.sdk.android.auth.AuthorizationClient
+import com.spotify.sdk.android.auth.AuthorizationRequest
+import com.spotify.sdk.android.auth.AuthorizationResponse
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -150,15 +156,62 @@ class SpotifyRemoteEngine @Inject constructor(
         SpotifyAppRemote.isSpotifyInstalled(context)
     }.getOrDefault(false)
 
-    fun setEnabled(on: Boolean) {
+    fun setEnabled(on: Boolean, hostActivity: Activity? = null) {
         prefs.edit { putBoolean(KEY_ENABLED, on) }
         _enabled.value = on
         if (on) {
             if (_clientId.value.isNotBlank()) {
-                connect(showAuthView = true)
+                connect(showAuthView = true, hostActivity = hostActivity)
             }
         } else {
             disconnect()
+        }
+    }
+
+    /** Builds the official Spotify SDK login intent to request explicit user authorization for App Remote. */
+    fun createAuthorizationIntent(activity: Activity, forceDialog: Boolean = false): Intent? {
+        val id = _clientId.value.trim()
+        if (id.isBlank()) {
+            _connectionState.value = SpotifyConnectionState.Error(
+                "Falta el Spotify Client ID. Configúralo en Ajustes > Spotify."
+            )
+            return null
+        }
+        val redirect = _redirectUri.value.trim().ifBlank { DEFAULT_REDIRECT_URI }
+        val request = AuthorizationRequest.Builder(id, AuthorizationResponse.Type.TOKEN, redirect)
+            .setScopes(
+                arrayOf(
+                    "app-remote-control",
+                    "user-read-playback-state",
+                    "user-modify-playback-state",
+                    "user-library-read",
+                    "user-library-modify",
+                )
+            )
+            .setShowDialog(forceDialog)
+            .build()
+        return AuthorizationClient.createLoginActivityIntent(activity, request)
+    }
+
+    /** Processes the result from Spotify's LoginActivity and connects App Remote immediately upon authorization. */
+    fun handleAuthorizationResult(resultCode: Int, data: Intent?, hostActivity: Activity? = null) {
+        val response = AuthorizationClient.getResponse(resultCode, data)
+        when (response.type) {
+            AuthorizationResponse.Type.TOKEN,
+            AuthorizationResponse.Type.CODE -> {
+                Timber.tag(TAG).i("Spotify explicit authorization succeeded; connecting App Remote")
+                connect(showAuthView = true, hostActivity = hostActivity)
+            }
+            AuthorizationResponse.Type.ERROR -> {
+                val msg = response.error?.takeIf { it.isNotBlank() } ?: "Error desconocido al autorizar Spotify"
+                Timber.tag(TAG).e("Spotify explicit authorization failed: %s", msg)
+                _connectionState.value = SpotifyConnectionState.Error("Autorización rechazada: $msg")
+            }
+            else -> {
+                _connectionState.value = SpotifyConnectionState.Error(
+                    "Autorización cancelada. Revisa que tu Redirect URI (mochyspotify://callback), Package Name y SHA-1 estén guardados en Spotify Developers."
+                )
+            }
         }
     }
 
@@ -174,13 +227,13 @@ class SpotifyRemoteEngine @Inject constructor(
         _redirectUri.value = cleaned
     }
 
-    fun connect(showAuthView: Boolean = true) {
+    fun connect(showAuthView: Boolean = true, hostActivity: Activity? = null) {
         scope.launch {
-            connectAndAwait(showAuthView)
+            connectAndAwait(showAuthView, hostActivity)
         }
     }
 
-    suspend fun connectAndAwait(showAuthView: Boolean = true): SpotifyAppRemote? {
+    suspend fun connectAndAwait(showAuthView: Boolean = true, hostActivity: Activity? = null): SpotifyAppRemote? {
         appRemote?.takeIf { it.isConnected }?.let { return it }
 
         val id = _clientId.value.trim()
@@ -210,9 +263,11 @@ class SpotifyRemoteEngine @Inject constructor(
             .showAuthView(showAuthView)
             .build()
 
+        val connectContext: Context = hostActivity ?: context
+
         mainHandler.post {
             try {
-                SpotifyAppRemote.connect(context, params, object : Connector.ConnectionListener {
+                SpotifyAppRemote.connect(connectContext, params, object : Connector.ConnectionListener {
                     override fun onConnected(remote: SpotifyAppRemote) {
                         Timber.tag(TAG).i("Connected to Spotify App Remote")
                         appRemote = remote
@@ -224,8 +279,12 @@ class SpotifyRemoteEngine @Inject constructor(
                     override fun onFailure(throwable: Throwable) {
                         Timber.tag(TAG).e(throwable, "Spotify App Remote connection failed")
                         appRemote = null
-                        val reason = throwable.message?.takeIf { it.isNotBlank() }
-                            ?: throwable.javaClass.simpleName
+                        val reason = when (throwable) {
+                            is UserNotAuthorizedException ->
+                                "Se requiere autorización explícita. Toca 'Autorizar y conectar' y verifica que el SHA-1 actual esté guardado en Spotify Developers."
+                            else -> throwable.message?.takeIf { it.isNotBlank() }
+                                ?: throwable.javaClass.simpleName
+                        }
                         _connectionState.value = SpotifyConnectionState.Error(reason)
                         if (!deferred.isCompleted) deferred.complete(null)
                     }
