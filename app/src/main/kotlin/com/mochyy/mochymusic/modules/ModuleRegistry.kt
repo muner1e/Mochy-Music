@@ -9,7 +9,6 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.core.content.edit
-import com.mochyy.mochymusic.constants.EnableMonochromeBackendKey
 import com.mochyy.mochymusic.constants.AllowHttpKey
 import com.mochyy.mochymusic.constants.AllowLocalNetworkKey
 import com.mochyy.mochymusic.eq.mixer.ModuleProcessors
@@ -26,8 +25,7 @@ import com.mochyy.mochymusic.module.ModuleFields
 import com.mochyy.mochymusic.module.ModuleHost
 import com.mochyy.mochymusic.module.ModuleStorage
 import com.mochyy.mochymusic.module.bridge.BridgedModule
-import com.mochyy.mochymusic.module.jiosaavn.JioSaavnModule
-import com.mochyy.mochymusic.module.monochrome.MonochromeModule
+import com.mochyy.mochymusic.module.spotify.SpotifyModule
 import com.mochyy.mochymusic.modules.code.CodeModules
 import com.mochyy.mochymusic.modules.code.CodeSkinModule
 import com.mochyy.mochymusic.modules.graph.AppGraphStore
@@ -291,7 +289,7 @@ class ModuleRegistry @Inject constructor(
 
     fun all(): List<MochyModule> = modules.map { it.first }
 
-    fun isEnabled(id: String): Boolean = prefs.getBoolean("enabled_$id", id == SourceModules.YouTubeId)
+    fun isEnabled(id: String): Boolean = prefs.getBoolean("enabled_$id", id == SourceModules.YouTubeId || id == SpotifyModule.Id)
 
     fun hasAcknowledgedScriptWarning(id: String): Boolean = prefs.getBoolean("script_warn_ack_$id", false)
 
@@ -872,7 +870,7 @@ class ModuleRegistry @Inject constructor(
     // ---- loading --------------------------------------------------------------------------------
 
     private fun load(): List<Pair<MochyModule, ModuleOrigin>> {
-        val builtIn = listOf<MochyModule>(MonochromeModule(), JioSaavnModule()).map { it to ModuleOrigin.BuiltIn }
+        val builtIn = listOf<MochyModule>(SpotifyModule()).map { it to ModuleOrigin.BuiltIn }
         val apps = discover()
         val savedCode = savedCodeModules()
         CodeModules.tidy(context, savedCode.map { it.optString("folder") }.toSet())
@@ -918,7 +916,6 @@ class ModuleRegistry @Inject constructor(
         val community = communityProviders.filter { it.first.info.id !in BuiltInIds }
         // a module app, code zip, or official .mochypck replaces a built-in module with its id
         val replacing = (apps + code + officialProviders).map { it.first.info.id }.toSet()
-        migrateMonochromeSwitch()
         return (builtIn.filter { it.first.info.id !in replacing } + officialProviders + apps + code + web + local + community)
             .distinctBy { it.first.info.id }
             .onEach { (module, origin) ->
@@ -935,15 +932,6 @@ class ModuleRegistry @Inject constructor(
     }
 
     private fun storageNameFor(id: String) = "module_${ModuleSanitizer.safeSegment(id)}"
-
-    private fun migrateMonochromeSwitch() {
-        if (prefs.getBoolean("migrated_monochrome", false)) return
-        val wasOn = runCatching { context.dataStore.get(EnableMonochromeBackendKey, false) }.getOrDefault(false)
-        prefs.edit {
-            if (wasOn) putBoolean("enabled_${MonochromeModule.Id}", true)
-            putBoolean("migrated_monochrome", true)
-        }
-    }
 
     private fun hostFor(module: MochyModule, origin: ModuleOrigin) = object : ModuleHost {
         private val id = module.info.id
@@ -1030,7 +1018,7 @@ class ModuleRegistry @Inject constructor(
 
     companion object {
         private const val LocalNetworkKey = "local_network_"
-        private val BuiltInIds = setOf(MonochromeModule.Id, JioSaavnModule.Id)
+        private val BuiltInIds = setOf(SpotifyModule.Id)
         private const val Tag = "ModuleRegistry"
         private const val WebModulesKey = "web_modules"
         private const val LocalModulesKey = "local_modules"

@@ -13,6 +13,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -43,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -339,6 +341,15 @@ fun MochySettingsScreen(navController: NavController, pane: SettingsPane? = null
                             .padding(horizontal = 20.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
+                        // Spotify Premium base playback & sync configuration
+                        CategoryBubble(
+                            title = "Spotify Premium",
+                            iconRes = R.drawable.provider_spotify,
+                            selected = selected == SpotifyBaseSettingsRoute,
+                            useRawImage = true,
+                            onClick = { open(SpotifyBaseSettingsRoute) }
+                        )
+
                         // in the order of the design: sound first, then how the app acts and looks, then the rest
                         CategoryBubble(
                             title = stringResource(R.string.settings_audio_lab_category),
@@ -508,6 +519,7 @@ internal fun CategoryBubble(
     onClick: () -> Unit,
     // lit while its page is open beside the list on a wide screen
     selected: Boolean = false,
+    useRawImage: Boolean = false,
 ) {
     Box(
         modifier = Modifier
@@ -530,12 +542,21 @@ internal fun CategoryBubble(
                     .background(IconBgColor),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    painter = painterResource(iconRes),
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(20.dp)
-                )
+                if (useRawImage) {
+                    Image(
+                        painter = painterResource(iconRes),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        painter = painterResource(iconRes),
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
             Spacer(modifier = Modifier.width(12.dp))
             Text(

@@ -1,22 +1,32 @@
-name: CI & Debug Build
+name: Build Mochy Spotify (arm64)
 
 on:
   workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Build type (release recomendado para uso diario)'
+        type: choice
+        options:
+          - release
+          - debug
+        default: release
   push:
-    branches: [ '**' ]
+    branches:
+      - main
     paths-ignore:
       - 'README.md'
+      - 'README_ES.md'
       - 'fastlane/**'
       - 'assets/**'
       - '.github/**/*.md'
-  pull_request:
-    branches: [ '**' ]
 
 jobs:
-  build_debug:
-    name: Build Universal FOSS Debug
+  build_arm64:
+    name: Build arm64 FOSS APK
     runs-on: ubuntu-latest
     if: github.actor != 'dependabot[bot]'
+    env:
+      BUILD_TYPE: ${{ github.event.inputs.build_type || 'release' }}
     steps:
       - uses: actions/checkout@v5
 
@@ -34,37 +44,71 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Generate debug.keystore
-        run: |
-          mkdir -p ~/.android
-          keytool -genkey -v \
-            -keystore ~/.android/debug.keystore \
-            -storepass android \
-            -alias androiddebugkey \
-            -keypass android \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
-
-      - name: Build Debug APK
+      - name: Configure signing keystore
         env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          mkdir -p ~/.android app/keystore
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > app/keystore/release.keystore
+            echo "Using persistent release keystore from GitHub Secrets"
+            SHA1=$(keytool -list -v -keystore app/keystore/release.keystore -storepass "$STORE_PASSWORD" -alias "$KEY_ALIAS" | grep 'SHA1:' | head -n 1 | awk '{print $2}')
+          else
+            echo "No RELEASE_KEYSTORE_BASE64 secret found; generating temporary debug.keystore"
+            keytool -genkey -v \
+              -keystore ~/.android/debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Mochy Spotify,O=Android,C=US"
+            SHA1=$(keytool -list -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey | grep 'SHA1:' | head -n 1 | awk '{print $2}')
+          fi
+          echo "SIGNING_SHA1=$SHA1" >> "$GITHUB_ENV"
+
+      - name: Build arm64 FOSS APK
+        env:
+          SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
+          SPOTIFY_REDIRECT_URI: ${{ secrets.SPOTIFY_REDIRECT_URI }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
           LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
-          # what makes these the official builds the module store answers; forks' runs never get it
-          MODULE_STORE_KEY: ${{ secrets.MODULE_STORE_KEY }}
           LIBREFM_API_KEY: ${{ secrets.LIBREFM_API_KEY }}
           LIBREFM_SECRET: ${{ secrets.LIBREFM_SECRET }}
           DISCORD_CLIENT_ID: ${{ secrets.DISCORD_CLIENT_ID }}
           DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
           ONEDRIVE_CLIENT_ID: ${{ secrets.ONEDRIVE_CLIENT_ID }}
         run: |
-          ./gradlew assembleUniversalFossDebug --no-configuration-cache --console=plain --warning-mode summary
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            ./gradlew assembleArm64FossDebug --no-configuration-cache --console=plain --warning-mode summary
+          else
+            ./gradlew assembleArm64FossRelease --no-configuration-cache --console=plain --warning-mode summary
+          fi
 
-      - name: Upload Debug APK
+      - name: Publish Spotify setup summary
+        run: |
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            PKG="com.mochy.mochymusic.spotify.debug"
+          else
+            PKG="com.mochy.mochymusic.spotify"
+          fi
+          {
+            echo "### Mochy Spotify (arm64-v8a) — Datos para Spotify Developers"
+            echo "- **Package Name:** \`$PKG\`"
+            echo "- **Redirect URI:** \`${SPOTIFY_REDIRECT_URI:-mochyspotify://callback}\`"
+            echo "- **SHA-1 Fingerprint:** \`$SIGNING_SHA1\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload arm64 APK
         uses: actions/upload-artifact@v4
         with:
-          name: app-universal-foss-debug
-          path: app/build/outputs/apk/universalFoss/debug/*.apk
-          # a debug apk is only for trying the build, after a week it's just eating actions storage
-          retention-days: 7
+          name: mochy-spotify-arm64-${{ env.BUILD_TYPE }}
+          path: app/build/outputs/apk/arm64Foss/${{ env.BUILD_TYPE }}/*.apk
+          retention-days: 14

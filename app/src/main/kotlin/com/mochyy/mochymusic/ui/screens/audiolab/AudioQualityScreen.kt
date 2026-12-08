@@ -46,9 +46,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.compose.runtime.collectAsState
 import com.mochyy.mochymusic.module.AccountState
 import com.mochyy.mochymusic.module.ModuleFeature
-import com.mochyy.mochymusic.module.jiosaavn.JioSaavnModule
 import com.mochyy.mochymusic.module.ServiceIds
-import com.mochyy.mochymusic.module.monochrome.MonochromeModule
 import com.mochyy.mochymusic.modules.SourceModules
 import com.mochyy.mochymusic.ui.theme.RoundedCornerShape
 import com.mochyy.mochymusic.viewmodels.ModulesViewModel
@@ -120,26 +118,7 @@ fun AudioQualityScreen(
     val first = order.firstOrNull(usable)
     val effective = when (first) {
         null -> Effective(AudioQuality.LOW, stringResource(R.string.aq_nothing_on), stringResource(R.string.aq_turn_provider_on))
-        MonochromeModule.Id -> Effective(AudioQuality.LOSSLESS, "Monochrome", "FLAC · lossless")
-        ServiceIds.APPLE_MUSIC -> {
-            val pick = entries.firstOrNull { it.module.info.id == first }?.picks?.get("quality")
-            if (pick == "he64") Effective(AudioQuality.MEDIUM, "Apple Music", "HE-AAC 64")
-            else Effective(AudioQuality.HIGH, "Apple Music", "AAC 256")
-        }
-        ServiceIds.NAVIDROME -> {
-            val pick = entries.firstOrNull { it.module.info.id == first }?.picks?.get("quality")
-            when (pick) {
-                "opus192" -> Effective(AudioQuality.HIGH, "Navidrome", "Opus 192")
-                "mp3_320" -> Effective(AudioQuality.HIGH, "Navidrome", "MP3 320")
-                "mp3_192" -> Effective(AudioQuality.MEDIUM, "Navidrome", "MP3 192")
-                "flac" -> Effective(AudioQuality.LOSSLESS, "Navidrome", "FLAC · lossless")
-                else -> Effective(AudioQuality.LOSSLESS, "Navidrome", "Original · lossless")
-            }
-        }
-        JioSaavnModule.Id -> {
-            val pick = entries.firstOrNull { it.id == first }?.picks?.get(JioSaavnModule.ChoiceQuality) ?: JioSaavnModule.Option320
-            Effective(if (pick == JioSaavnModule.Option96) AudioQuality.MEDIUM else AudioQuality.HIGH, "JioSaavn", "AAC $pick")
-        }
+        ServiceIds.SPOTIFY -> Effective(AudioQuality.HIGH, "Spotify", "Spotify App Remote")
         SourceModules.YouTubeId -> {
             val tier = if (quality == AudioQuality.AUTO) (if (metered) AudioQuality.MEDIUM else AudioQuality.HIGH) else quality
             val option = YouTubeOptions.first { it.quality == tier }
@@ -190,8 +169,6 @@ fun AudioQualityScreen(
                             modules.setPick(id, qualityChoice.id, option.id)
                         }
                     }
-                } else if (id == MonochromeModule.Id) {
-                    QualityRow(stringResource(R.string.aq_quality_lossless), stringResource(R.string.aq_desc_monochrome_lossless), selected = true, enabled = active) {}
                 }
                 LabTextAction(stringResource(R.string.aq_module_settings, entry.module.info.name), R.drawable.navigate_next) {
                     navController.navigate(com.mochyy.mochymusic.ui.screens.settings.modules.moduleRoute(id))
@@ -258,9 +235,7 @@ private fun Footnote(text: String) {
 }
 
 internal fun providerLogo(id: String): Int? = when (id) {
-    ServiceIds.APPLE_MUSIC -> R.drawable.provider_apple_music
-    ServiceIds.NAVIDROME -> R.drawable.provider_navidrome
-    MonochromeModule.Id -> R.drawable.provider_monochrome
+    ServiceIds.SPOTIFY -> R.drawable.provider_spotify
     SourceModules.YouTubeId -> R.drawable.provider_youtube_music
     else -> null
 }

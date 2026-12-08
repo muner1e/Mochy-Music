@@ -13,7 +13,6 @@ import com.mochyy.mochymusic.module.SourceModule
 import com.mochyy.mochymusic.module.SourceStream
 import com.mochyy.mochymusic.module.StreamFormat
 import com.mochyy.mochymusic.module.TrackQuery
-import com.mochyy.mochymusic.module.monochrome.MonochromeModule
 import com.mochyy.mochymusic.modules.graph.AppRoutes
 import com.mochyy.mochymusic.modules.graph.ProviderStats
 import com.mochyy.mochymusic.modules.graph.Slot
@@ -50,15 +49,7 @@ class SourceModules @Inject constructor(
     val order: StateFlow<List<String>> = _order.asStateFlow()
 
     private fun readOrder(): List<String> {
-        var saved = prefs.getString("provider_order", null)?.split(',')?.filter { it.isNotBlank() }.orEmpty()
-        // monochrome is preferred when it has the song since its lossless, first by default and moved to the top once for orders saved before it was
-        if (!prefs.getBoolean("order_monochrome_first", false)) {
-            saved = listOf(MonochromeModule.Id) + saved.filter { it != MonochromeModule.Id }
-            prefs.edit {
-                putString("provider_order", (saved + KnownOrder).distinct().joinToString(","))
-                putBoolean("order_monochrome_first", true)
-            }
-        }
+        val saved = prefs.getString("provider_order", null)?.split(',')?.filter { it.isNotBlank() }.orEmpty()
         return (saved + KnownOrder).distinct()
     }
 
@@ -285,6 +276,6 @@ class SourceModules @Inject constructor(
         /** youtube music in the provider order: not a module, and needs no account */
         const val YouTubeId = "youtube"
         // modules added later (jiosaavn, link modules) aren't listed: refresh slots them in just ahead of youtube, where they get asked
-        private val KnownOrder = listOf(MonochromeModule.Id, ServiceIds.NAVIDROME, ServiceIds.APPLE_MUSIC, YouTubeId)
+        private val KnownOrder = listOf(YouTubeId)
     }
 }

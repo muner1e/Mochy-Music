@@ -13,9 +13,13 @@ import com.mochyy.mochymusic.constants.AppleMusicSyncLikesKey
 import com.mochyy.mochymusic.constants.AppleMusicSyncPlaylistsKey
 import com.mochyy.mochymusic.constants.LastAppleMusicSyncKey
 import com.mochyy.mochymusic.constants.LastNavidromeSyncKey
+import com.mochyy.mochymusic.constants.LastSpotifySyncKey
 import com.mochyy.mochymusic.constants.NavidromeSyncHistoryKey
 import com.mochyy.mochymusic.constants.NavidromeSyncLikesKey
 import com.mochyy.mochymusic.constants.NavidromeSyncPlaylistsKey
+import com.mochyy.mochymusic.constants.SpotifySyncHistoryKey
+import com.mochyy.mochymusic.constants.SpotifySyncLikesKey
+import com.mochyy.mochymusic.constants.SpotifySyncPlaylistsKey
 import com.mochyy.mochymusic.db.MusicDatabase
 import com.mochyy.mochymusic.db.entities.Event
 import com.mochyy.mochymusic.db.entities.PlaylistSongMap
@@ -102,6 +106,12 @@ class ServiceSyncEngine @Inject constructor(
     )
 
     private fun keysFor(serviceId: String): ServicePrefKeys = when (serviceId) {
+        ServiceIds.SPOTIFY -> ServicePrefKeys(
+            syncHistory = SpotifySyncHistoryKey,
+            syncLikes = SpotifySyncLikesKey,
+            syncPlaylists = SpotifySyncPlaylistsKey,
+            lastSync = LastSpotifySyncKey,
+        )
         ServiceIds.NAVIDROME -> ServicePrefKeys(
             syncHistory = NavidromeSyncHistoryKey,
             syncLikes = NavidromeSyncLikesKey,
@@ -612,7 +622,7 @@ class ServiceSyncEngine @Inject constructor(
     companion object {
         private const val AUTO_SYNC_COOLDOWN_MS = 5L * 60 * 1000
         private const val MATCH_CONCURRENCY = 6
-        private val SupportedServices = listOf(ServiceIds.APPLE_MUSIC, ServiceIds.NAVIDROME)
+        private val SupportedServices = listOf(ServiceIds.SPOTIFY, ServiceIds.APPLE_MUSIC, ServiceIds.NAVIDROME)
 
         fun from(context: Context): ServiceSyncEngine? = runCatching {
             EntryPointAccessors.fromApplication(context.applicationContext, Accessor::class.java).serviceSyncEngine()

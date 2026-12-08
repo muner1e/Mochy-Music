@@ -30,8 +30,8 @@ extensions.configure<ApplicationExtension> {
     ndkVersion = "27.0.12077973"
 
     defaultConfig {
-        // a new id since 10.0.0's own key, so it installs next to the old debug-key mochy and people can still back that one up
-        applicationId = "com.mochy.mochymusic"
+        // dedicated fork application id so it installs cleanly alongside official Mochy Music
+        applicationId = "com.mochy.mochymusic.spotify"
         minSdk = 24
         targetSdk = 37
         versionCode = 79
@@ -39,6 +39,14 @@ extensions.configure<ApplicationExtension> {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
+
+        // Spotify App Remote SDK config (can also be overridden at runtime in Settings -> Spotify)
+        val spotifyClientId = localProperties.getProperty("SPOTIFY_CLIENT_ID") ?: System.getenv("SPOTIFY_CLIENT_ID") ?: ""
+        val spotifyRedirectUri = localProperties.getProperty("SPOTIFY_REDIRECT_URI")
+            ?: System.getenv("SPOTIFY_REDIRECT_URI")?.takeIf { it.isNotBlank() }
+            ?: "mochyspotify://callback"
+        buildConfigField("String", "SPOTIFY_CLIENT_ID", "\"$spotifyClientId\"")
+        buildConfigField("String", "SPOTIFY_REDIRECT_URI", "\"$spotifyRedirectUri\"")
 
         // LastFM API keys from local.properties locally, GitHub Secrets on CI. never commit them
         val lastFmKey = localProperties.getProperty("LASTFM_API_KEY") ?: System.getenv("LASTFM_API_KEY") ?: ""
@@ -478,9 +486,12 @@ dependencies {
     implementation(project(":providers:shazamkit"))
     implementation(project(":modules:api"))
     implementation(project(":modules:pack"))
-    implementation(project(":modules:monochrome"))
-    implementation(project(":modules:jiosaavn"))
+    implementation(project(":modules:spotify"))
     implementation(project(":modules:bridge"))
+
+    // Official Spotify App Remote SDK (controls official Spotify app on-device for Premium audio)
+    implementation(files("libs/spotify-app-remote-release-0.8.0.aar"))
+    implementation("com.google.code.gson:gson:2.11.0")
 
 
     implementation(libs.ktor.client.core)

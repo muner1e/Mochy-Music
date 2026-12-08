@@ -1,0 +1,595 @@
+// SpotifyRemoteEngine.kt
+// Uses the official Spotify Android app (via Spotify App Remote SDK) as the underlying audio engine
+// while Mochy Music acts as the UI, library, queue, and lyrics layer on top.
+
+package com.mochyy.mochymusic.playback.spotify
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import androidx.core.content.edit
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import com.mochyy.mochymusic.BuildConfig
+import com.mochyy.mochymusic.backend.ServiceLinkResolver
+import com.mochyy.mochymusic.di.ApplicationScope
+import com.mochyy.mochymusic.extensions.metadata
+import com.mochyy.mochymusic.link.LinkPlayer
+import com.mochyy.mochymusic.models.MediaMetadata
+import com.mochyy.mochymusic.module.ServiceIds
+import com.mochyy.mochymusic.playback.queues.Queue
+import com.mochyy.mochymusic.ui.component.TopToaster
+import com.spotify.android.appremote.api.ConnectionParams
+import com.spotify.android.appremote.api.Connector
+import com.spotify.android.appremote.api.SpotifyAppRemote
+import com.spotify.protocol.client.Subscription
+import com.spotify.protocol.types.PlayerState
+import com.spotify.protocol.types.Repeat
+import com.spotify.protocol.types.Track
+import dagger.hilt.EntryPoint
+import dagger.hilt.InstallIn
+import dagger.hilt.android.qualifiers.ApplicationContext
+import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import timber.log.Timber
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import javax.inject.Inject
+import javax.inject.Singleton
+
+@EntryPoint
+@InstallIn(SingletonComponent::class)
+interface SpotifyRemoteEntryPoint {
+    fun spotifyRemoteEngine(): SpotifyRemoteEngine
+}
+
+sealed interface SpotifyConnectionState {
+    data object Disconnected : SpotifyConnectionState
+    data object Connecting : SpotifyConnectionState
+    data object Connected : SpotifyConnectionState
+    data class Error(val message: String) : SpotifyConnectionState
+}
+
+data class SpotifyPlaybackSnapshot(
+    val trackUri: String? = null,
+    val song: MediaMetadata? = null,
+    val isPlaying: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val playbackSpeed: Float = 1f,
+    val readAtMs: Long = System.currentTimeMillis(),
+    val shuffle: Boolean = false,
+    val repeatMode: Int = Player.REPEAT_MODE_OFF,
+    val canSkipNext: Boolean = true,
+    val canSkipPrev: Boolean = true,
+    val queueTitle: String? = "Spotify",
+    val upNext: List<MediaMetadata> = emptyList(),
+) {
+    fun positionAt(nowMs: Long): Long {
+        if (!isPlaying) return positionMs.coerceAtLeast(0L)
+        val elapsed = ((nowMs - readAtMs).coerceAtLeast(0L) * playbackSpeed.coerceAtLeast(0.5f)).toLong()
+        val raw = (positionMs + elapsed).coerceAtLeast(0L)
+        return if (durationMs > 0L) raw.coerceAtMost(durationMs) else raw
+    }
+}
+
+@Singleton
+class SpotifyRemoteEngine @Inject constructor(
+    @ApplicationContext private val context: Context,
+    @ApplicationScope private val scope: CoroutineScope,
+) {
+    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val _enabled = MutableStateFlow(prefs.getBoolean(KEY_ENABLED, false))
+    val enabled: StateFlow<Boolean> = _enabled.asStateFlow()
+
+    private val _clientId = MutableStateFlow(
+        prefs.getString(KEY_CLIENT_ID, null)?.takeIf { it.isNotBlank() }
+            ?: BuildConfig.SPOTIFY_CLIENT_ID
+    )
+    val clientId: StateFlow<String> = _clientId.asStateFlow()
+
+    private val _redirectUri = MutableStateFlow(
+        prefs.getString(KEY_REDIRECT_URI, null)?.takeIf { it.isNotBlank() }
+            ?: BuildConfig.SPOTIFY_REDIRECT_URI
+    )
+    val redirectUri: StateFlow<String> = _redirectUri.asStateFlow()
+
+    private val _connectionState = MutableStateFlow<SpotifyConnectionState>(SpotifyConnectionState.Disconnected)
+    val connectionState: StateFlow<SpotifyConnectionState> = _connectionState.asStateFlow()
+
+    private val _snapshot = MutableStateFlow<SpotifyPlaybackSnapshot?>(null)
+    val snapshot: StateFlow<SpotifyPlaybackSnapshot?> = _snapshot.asStateFlow()
+
+    /** True when Spotify base mode is enabled AND App Remote is connected. */
+    val isActive: StateFlow<Boolean> = combine(_enabled, _connectionState) { on, state ->
+        on && state is SpotifyConnectionState.Connected
+    }.stateIn(scope, SharingStarted.Eagerly, false)
+
+    @Volatile
+    private var appRemote: SpotifyAppRemote? = null
+    private var playerStateSub: Subscription<PlayerState>? = null
+    private var pendingConnect: CompletableDeferred<SpotifyAppRemote?>? = null
+    private var queueJob: Job? = null
+
+    // Maps spotify:track:<id> -> original Mochy MediaMetadata so Room DB, likes & lyrics stay matched
+    private val uriToLocalMetadata = ConcurrentHashMap<String, MediaMetadata>()
+    // Maps Mochy song id -> spotify:track:<id>
+    private val songIdToSpotifyUri = ConcurrentHashMap<String, String>()
+
+    // Tracks queued from Mochy so the Queue sheet can display upcoming items
+    @Volatile
+    private var pendingUpNext: List<MediaMetadata> = emptyList()
+    @Volatile
+    private var currentQueueTitle: String? = "Spotify"
+
+    fun isSpotifyInstalled(): Boolean = runCatching {
+        SpotifyAppRemote.isSpotifyInstalled(context)
+    }.getOrDefault(false)
+
+    fun setEnabled(on: Boolean) {
+        prefs.edit { putBoolean(KEY_ENABLED, on) }
+        _enabled.value = on
+        if (on) {
+            if (_clientId.value.isNotBlank()) {
+                connect(showAuthView = true)
+            }
+        } else {
+            disconnect()
+        }
+    }
+
+    fun setClientId(value: String) {
+        val cleaned = value.trim()
+        prefs.edit { putString(KEY_CLIENT_ID, cleaned) }
+        _clientId.value = cleaned
+    }
+
+    fun setRedirectUri(value: String) {
+        val cleaned = value.trim().ifBlank { DEFAULT_REDIRECT_URI }
+        prefs.edit { putString(KEY_REDIRECT_URI, cleaned) }
+        _redirectUri.value = cleaned
+    }
+
+    fun connect(showAuthView: Boolean = true) {
+        scope.launch {
+            connectAndAwait(showAuthView)
+        }
+    }
+
+    suspend fun connectAndAwait(showAuthView: Boolean = true): SpotifyAppRemote? {
+        appRemote?.takeIf { it.isConnected }?.let { return it }
+
+        val id = _clientId.value.trim()
+        if (id.isBlank()) {
+            _connectionState.value = SpotifyConnectionState.Error(
+                "Falta el Spotify Client ID. Configúralo en Ajustes > Spotify."
+            )
+            return null
+        }
+        if (!isSpotifyInstalled()) {
+            _connectionState.value = SpotifyConnectionState.Error(
+                "La app oficial de Spotify no está instalada en este celular."
+            )
+            return null
+        }
+
+        pendingConnect?.takeIf { !it.isCompleted }?.let { existing ->
+            return withTimeoutOrNull(CONNECT_TIMEOUT_MS) { existing.await() }
+        }
+
+        val deferred = CompletableDeferred<SpotifyAppRemote?>()
+        pendingConnect = deferred
+        _connectionState.value = SpotifyConnectionState.Connecting
+
+        val params = ConnectionParams.Builder(id)
+            .setRedirectUri(_redirectUri.value.trim().ifBlank { DEFAULT_REDIRECT_URI })
+            .showAuthView(showAuthView)
+            .build()
+
+        mainHandler.post {
+            try {
+                SpotifyAppRemote.connect(context, params, object : Connector.ConnectionListener {
+                    override fun onConnected(remote: SpotifyAppRemote) {
+                        Timber.tag(TAG).i("Connected to Spotify App Remote")
+                        appRemote = remote
+                        _connectionState.value = SpotifyConnectionState.Connected
+                        subscribeToPlayerState(remote)
+                        if (!deferred.isCompleted) deferred.complete(remote)
+                    }
+
+                    override fun onFailure(throwable: Throwable) {
+                        Timber.tag(TAG).e(throwable, "Spotify App Remote connection failed")
+                        appRemote = null
+                        val reason = throwable.message?.takeIf { it.isNotBlank() }
+                            ?: throwable.javaClass.simpleName
+                        _connectionState.value = SpotifyConnectionState.Error(reason)
+                        if (!deferred.isCompleted) deferred.complete(null)
+                    }
+                })
+            } catch (e: Throwable) {
+                Timber.tag(TAG).e(e, "Exception while calling SpotifyAppRemote.connect")
+                _connectionState.value = SpotifyConnectionState.Error(e.message ?: "Error al conectar")
+                if (!deferred.isCompleted) deferred.complete(null)
+            }
+        }
+
+        val connected = withTimeoutOrNull(CONNECT_TIMEOUT_MS) { deferred.await() }
+        if (connected == null && _connectionState.value is SpotifyConnectionState.Connecting) {
+            _connectionState.value = SpotifyConnectionState.Error("Tiempo de espera agotado al conectar con Spotify.")
+        }
+        return connected
+    }
+
+    fun disconnect() {
+        queueJob?.cancel()
+        queueJob = null
+        mainHandler.post {
+            runCatching { playerStateSub?.cancel() }
+            playerStateSub = null
+            appRemote?.let { remote ->
+                runCatching { SpotifyAppRemote.disconnect(remote) }
+            }
+            appRemote = null
+            _snapshot.value = null
+            _connectionState.value = SpotifyConnectionState.Disconnected
+        }
+    }
+
+    private fun subscribeToPlayerState(remote: SpotifyAppRemote) {
+        runCatching { playerStateSub?.cancel() }
+        playerStateSub = remote.playerApi.subscribeToPlayerState()
+            .setEventCallback { state ->
+                onPlayerState(state)
+            }
+            .setErrorCallback { error ->
+                Timber.tag(TAG).w(error, "Spotify player state subscription error")
+            }
+    }
+
+    private fun onPlayerState(state: PlayerState) {
+        val track = state.track
+        val now = System.currentTimeMillis()
+        val metadata = track?.let(::mapTrackToMetadata)
+
+        // Advance local upNext preview when the track transitions to one of our queued songs
+        val remaining = if (metadata != null && pendingUpNext.isNotEmpty()) {
+            val idx = pendingUpNext.indexOfFirst {
+                it.id == metadata.id || it.title.equals(metadata.title, ignoreCase = true)
+            }
+            if (idx >= 0) pendingUpNext.drop(idx + 1).also { pendingUpNext = it } else pendingUpNext
+        } else {
+            pendingUpNext
+        }
+
+        val media3Repeat = when (state.playbackOptions?.repeatMode) {
+            Repeat.ONE -> Player.REPEAT_MODE_ONE
+            Repeat.ALL -> Player.REPEAT_MODE_ALL
+            else -> Player.REPEAT_MODE_OFF
+        }
+
+        _snapshot.value = SpotifyPlaybackSnapshot(
+            trackUri = track?.uri,
+            song = metadata,
+            isPlaying = !state.isPaused,
+            positionMs = state.playbackPosition.coerceAtLeast(0L),
+            durationMs = (track?.duration ?: 0L).coerceAtLeast(0L),
+            playbackSpeed = state.playbackSpeed.takeIf { it > 0f } ?: 1f,
+            readAtMs = now,
+            shuffle = state.playbackOptions?.isShuffling == true,
+            repeatMode = media3Repeat,
+            canSkipNext = state.playbackRestrictions?.canSkipNext ?: true,
+            canSkipPrev = state.playbackRestrictions?.canSkipPrev ?: true,
+            queueTitle = currentQueueTitle ?: track?.album?.name ?: "Spotify",
+            upNext = remaining,
+        )
+    }
+
+    private fun mapTrackToMetadata(track: Track): MediaMetadata {
+        val uri = track.uri.orEmpty()
+        val cached = uriToLocalMetadata[uri]
+        val artworkUrl = spotifyImageUrl(track.imageUri?.raw) ?: cached?.thumbnailUrl
+        val artists = track.artists?.mapNotNull { artist ->
+            val name = artist?.name?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            MediaMetadata.Artist(id = artist.uri, name = name)
+        }.orEmpty().ifEmpty {
+            track.artist?.name?.takeIf { it.isNotBlank() }
+                ?.let { listOf(MediaMetadata.Artist(id = track.artist?.uri, name = it)) }
+                ?: cached?.artists.orEmpty()
+        }
+        val durationSec = ((track.duration) / 1000L).toInt().takeIf { it > 0 } ?: (cached?.duration ?: -1)
+        val album = track.album?.let { alb ->
+            val name = alb.name?.takeIf { it.isNotBlank() } ?: return@let null
+            MediaMetadata.Album(id = alb.uri.orEmpty(), title = name)
+        } ?: cached?.album
+
+        return MediaMetadata(
+            id = cached?.id ?: uri.ifBlank { "spotify:${track.name}" },
+            title = track.name?.takeIf { it.isNotBlank() } ?: cached?.title.orEmpty(),
+            artists = artists,
+            duration = durationSec,
+            thumbnailUrl = artworkUrl,
+            album = album,
+            explicit = cached?.explicit ?: false,
+            liked = cached?.liked ?: false,
+        )
+    }
+
+    // ---- Playback control ----------------------------------------------------------------------
+
+    /**
+     * Intercepts queue playback when Spotify base mode is enabled.
+     * Local files (localUri != null) return false so Mochy still plays them natively.
+     */
+    fun takeQueue(queue: Queue): Boolean {
+        if (!_enabled.value) return false
+        if (queue.preloadItem?.localUri != null) return false
+
+        queueJob?.cancel()
+        queueJob = scope.launch(Dispatchers.IO) {
+            val status = runCatching { queue.getInitialStatus() }.getOrNull()
+            val songs = status?.items?.mapNotNull { it.metadata }.orEmpty()
+            val pickedIndex = (status?.mediaItemIndex ?: 0).coerceIn(0, (songs.size - 1).coerceAtLeast(0))
+            val picked = songs.getOrNull(pickedIndex) ?: queue.preloadItem
+
+            if (picked == null) {
+                TopToaster.error("No se pudo cargar la canción para Spotify")
+                return@launch
+            }
+            if (picked.localUri != null) {
+                // Local audio file: let Mochy play it directly
+                return@launch
+            }
+
+            val remote = connectAndAwait(showAuthView = true)
+            if (remote == null) {
+                TopToaster.error("No se pudo conectar con la app oficial de Spotify")
+                return@launch
+            }
+
+            val spotifyUri = resolveSpotifyUri(picked)
+            if (spotifyUri == null) {
+                TopToaster.error("No se encontró \"${picked.title}\" en Spotify")
+                return@launch
+            }
+
+            currentQueueTitle = status?.title ?: "Spotify"
+            val following = if (songs.size > pickedIndex + 1) {
+                songs.subList(pickedIndex + 1, minOf(songs.size, pickedIndex + 1 + MAX_PREQUEUE_TRACKS))
+            } else {
+                emptyList()
+            }
+            pendingUpNext = following
+
+            // Silence Mochy's local ExoPlayer so both players never overlap
+            withContext(Dispatchers.Main) {
+                LinkPlayer.connection?.pauseHere()
+                remote.playerApi.play(spotifyUri)
+                    .setErrorCallback { err ->
+                        Timber.tag(TAG).e(err, "Failed to play $spotifyUri on Spotify")
+                    }
+            }
+
+            // Queue upcoming songs in Spotify in background so Next / continuous playback works
+            for (nextSong in following.take(MAX_SPOTIFY_API_QUEUE)) {
+                val nextUri = resolveSpotifyUri(nextSong) ?: continue
+                withContext(Dispatchers.Main) {
+                    appRemote?.takeIf { it.isConnected }?.playerApi?.queue(nextUri)
+                }
+            }
+        }
+        return true
+    }
+
+    fun playNext(items: List<MediaItem>): Boolean = enqueueItems(items, "En cola de Spotify")
+
+    fun addToQueue(items: List<MediaItem>): Boolean = enqueueItems(items, "Añadido a la cola de Spotify")
+
+    private fun enqueueItems(items: List<MediaItem>, toastPrefix: String): Boolean {
+        if (!_enabled.value) return false
+        val songs = items.mapNotNull { it.metadata }.filter { it.localUri == null }
+        if (songs.isEmpty()) return false
+        scope.launch(Dispatchers.IO) {
+            val remote = connectAndAwait(showAuthView = false) ?: return@launch
+            var queued = 0
+            for (song in songs) {
+                val uri = resolveSpotifyUri(song) ?: continue
+                withContext(Dispatchers.Main) {
+                    remote.playerApi.queue(uri)
+                }
+                queued++
+            }
+            if (queued > 0) {
+                pendingUpNext = pendingUpNext + songs
+                val first = songs.first()
+                TopToaster.show(
+                    text = if (queued == 1) "$toastPrefix: ${first.title}" else "$toastPrefix ($queued canciones)",
+                    thumbnail = first.thumbnailUrl,
+                )
+            }
+        }
+        return true
+    }
+
+    fun playTrackDirect(song: MediaMetadata) {
+        scope.launch(Dispatchers.IO) {
+            val remote = connectAndAwait(showAuthView = true) ?: return@launch
+            val uri = resolveSpotifyUri(song) ?: return@launch
+            withContext(Dispatchers.Main) {
+                LinkPlayer.connection?.pauseHere()
+                remote.playerApi.play(uri)
+            }
+        }
+    }
+
+    fun togglePlayPause() {
+        val current = _snapshot.value
+        val now = System.currentTimeMillis()
+        if (current?.isPlaying == true) {
+            _snapshot.update { it?.copy(isPlaying = false, positionMs = it.positionAt(now), readAtMs = now) }
+            runOnRemote { it.playerApi.pause() }
+        } else {
+            _snapshot.update { it?.copy(isPlaying = true, positionMs = it.positionAt(now), readAtMs = now) }
+            runOnRemote { it.playerApi.resume() }
+        }
+    }
+
+    fun play() {
+        val now = System.currentTimeMillis()
+        _snapshot.update { it?.copy(isPlaying = true, positionMs = it.positionAt(now), readAtMs = now) }
+        runOnRemote { it.playerApi.resume() }
+    }
+
+    fun pause() {
+        val now = System.currentTimeMillis()
+        _snapshot.update { it?.copy(isPlaying = false, positionMs = it.positionAt(now), readAtMs = now) }
+        runOnRemote { it.playerApi.pause() }
+    }
+
+    fun seekTo(positionMs: Long) {
+        val clamped = positionMs.coerceAtLeast(0L)
+        _snapshot.update { it?.copy(positionMs = clamped, readAtMs = System.currentTimeMillis()) }
+        runOnRemote { it.playerApi.seekTo(clamped) }
+    }
+
+    fun skipNext() {
+        runOnRemote { it.playerApi.skipNext() }
+    }
+
+    fun skipPrevious() {
+        runOnRemote { it.playerApi.skipPrevious() }
+    }
+
+    fun setShuffle(on: Boolean) {
+        _snapshot.update { it?.copy(shuffle = on) }
+        runOnRemote { it.playerApi.setShuffle(on) }
+    }
+
+    fun setRepeat(media3RepeatMode: Int) {
+        val spotifyRepeat = when (media3RepeatMode) {
+            Player.REPEAT_MODE_ONE -> Repeat.ONE
+            Player.REPEAT_MODE_ALL -> Repeat.ALL
+            else -> Repeat.OFF
+        }
+        _snapshot.update { it?.copy(repeatMode = media3RepeatMode) }
+        runOnRemote { it.playerApi.setRepeat(spotifyRepeat) }
+    }
+
+    fun setTrackLiked(liked: Boolean) {
+        val uri = _snapshot.value?.trackUri ?: return
+        runOnRemote { remote ->
+            if (liked) remote.userApi.addToLibrary(uri) else remote.userApi.removeFromLibrary(uri)
+        }
+    }
+
+    private fun runOnRemote(action: (SpotifyAppRemote) -> Unit) {
+        val remote = appRemote
+        if (remote != null && remote.isConnected) {
+            mainHandler.post {
+                runCatching { action(remote) }
+                    .onFailure { Timber.tag(TAG).w(it, "Spotify remote command failed") }
+            }
+        } else if (_enabled.value) {
+            scope.launch {
+                val reconnected = connectAndAwait(showAuthView = false) ?: return@launch
+                withContext(Dispatchers.Main) {
+                    runCatching { action(reconnected) }
+                }
+            }
+        }
+    }
+
+    // ---- Spotify Track URI resolution ----------------------------------------------------------
+
+    suspend fun resolveSpotifyUri(song: MediaMetadata): String? {
+        extractSpotifyTrackUri(song.id)?.let { uri ->
+            cachePair(song, uri)
+            return uri
+        }
+        songIdToSpotifyUri[song.id]?.let { uri ->
+            uriToLocalMetadata[uri] = song
+            return uri
+        }
+        val link = ServiceLinkResolver.resolveLinkFor(ServiceIds.SPOTIFY, song)
+        val uri = link?.let(::extractSpotifyTrackUri)
+        if (uri != null) {
+            cachePair(song, uri)
+        }
+        return uri
+    }
+
+    private fun cachePair(song: MediaMetadata, uri: String) {
+        songIdToSpotifyUri[song.id] = uri
+        uriToLocalMetadata[uri] = song
+    }
+
+    companion object {
+        private const val TAG = "SpotifyRemoteEngine"
+        private const val PREFS_NAME = "spotify_remote_engine"
+        private const val KEY_ENABLED = "enabled"
+        private const val KEY_CLIENT_ID = "client_id"
+        private const val KEY_REDIRECT_URI = "redirect_uri"
+        const val DEFAULT_REDIRECT_URI = "mochyspotify://callback"
+        private const val CONNECT_TIMEOUT_MS = 20_000L
+        private const val MAX_PREQUEUE_TRACKS = 20
+        private const val MAX_SPOTIFY_API_QUEUE = 8
+
+        private val SPOTIFY_TRACK_ID_REGEX = Regex(
+            """(?:spotify:track:|open\.spotify\.com/(?:intl-[a-zA-Z-]+/)?track/)([A-Za-z0-9]{22})""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        fun extractSpotifyTrackUri(raw: String?): String? {
+            if (raw.isNullOrBlank()) return null
+            val match = SPOTIFY_TRACK_ID_REGEX.find(raw) ?: return null
+            return "spotify:track:${match.groupValues[1]}"
+        }
+
+        fun spotifyImageUrl(rawImageUri: String?): String? {
+            if (rawImageUri.isNullOrBlank()) return null
+            if (rawImageUri.startsWith("https://") || rawImageUri.startsWith("http://")) return rawImageUri
+            val id = rawImageUri.removePrefix("spotify:image:").trim()
+            return if (id.isNotEmpty()) "https://i.scdn.co/image/$id" else null
+        }
+
+        /** Computes the installed APK's signing certificate SHA-1 so the user can copy it directly into Spotify for Developers. */
+        fun appSigningSha1(context: Context): String? = runCatching {
+            val pm = context.packageManager
+            val certBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                val signingInfo = info.signingInfo ?: return null
+                val signatures = if (signingInfo.hasMultipleSigners()) {
+                    signingInfo.apkContentsSigners
+                } else {
+                    signingInfo.signingCertificateHistory
+                }
+                signatures?.firstOrNull()?.toByteArray()
+            } else {
+                @Suppress("DEPRECATION")
+                val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+                @Suppress("DEPRECATION")
+                info.signatures?.firstOrNull()?.toByteArray()
+            } ?: return null
+
+            MessageDigest.getInstance("SHA-1")
+                .digest(certBytes)
+                .joinToString(":") { "%02X".format(it) }
+        }.getOrNull()
+    }
+}

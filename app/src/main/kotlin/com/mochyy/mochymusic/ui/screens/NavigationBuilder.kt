@@ -408,6 +408,10 @@ fun NavGraphBuilder.navigationBuilder(
         com.mochyy.mochymusic.ui.screens.settings.SecuritySettingsScreen(navController = navController)
     }
 
+    composable(com.mochyy.mochymusic.ui.screens.settings.SpotifyBaseSettingsRoute) {
+        com.mochyy.mochymusic.ui.screens.settings.SpotifyBaseSettingsScreen(navController = navController)
+    }
+
     composable(com.mochyy.mochymusic.ui.screens.settings.PlaybackSettingsRoute) {
         com.mochyy.mochymusic.ui.screens.settings.PlaybackSettingsScreen(navController = navController)
     }

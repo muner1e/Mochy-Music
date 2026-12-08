@@ -1,6 +1,7 @@
 # Built application & library files
 *.apk
 *.aar
+!app/libs/*.aar
 *.ap_
 *.aab
 *.dex

@@ -118,6 +118,13 @@
 ## Queue Persistence Rules
 # Keep queue-related classes to prevent serialization issues in release builds
 -keep class com.mochyy.mochymusic.models.PersistQueue { *; }
+
+## Spotify App Remote SDK & Gson
+-keep class com.spotify.protocol.types.** { *; }
+-keep class com.spotify.android.appremote.** { *; }
+-keepattributes Signature, InnerClasses, EnclosingMethod
+-keep class com.google.gson.** { *; }
+-dontwarn com.fasterxml.jackson.**
 -keep class com.mochyy.mochymusic.models.PersistPlayerState { *; }
 -keep class com.mochyy.mochymusic.models.QueueData { *; }
 -keep class com.mochyy.mochymusic.models.QueueType { *; }

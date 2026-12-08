@@ -37,6 +37,9 @@ import com.mochyy.mochymusic.constants.AppleMusicSyncPlaylistsKey
 import com.mochyy.mochymusic.constants.NavidromeSyncHistoryKey
 import com.mochyy.mochymusic.constants.NavidromeSyncLikesKey
 import com.mochyy.mochymusic.constants.NavidromeSyncPlaylistsKey
+import com.mochyy.mochymusic.constants.SpotifySyncHistoryKey
+import com.mochyy.mochymusic.constants.SpotifySyncLikesKey
+import com.mochyy.mochymusic.constants.SpotifySyncPlaylistsKey
 import com.mochyy.mochymusic.module.ServiceIds
 import com.mochyy.mochymusic.modules.graph.Slot
 import com.mochyy.mochymusic.modules.graph.SlotRows
@@ -69,8 +72,8 @@ fun IntegrationManageScreen(
     val slots by appManager.slots.collectAsState()
     val entry = entries.firstOrNull { it.id == serviceId }
     val name = entry?.module?.info?.name ?: serviceId
-    // it can sync when the sync to slot would take it; spotify only imports now
-    val syncs = slots[Slot.Sync]?.let { view -> (view.rows + view.addable).any { it.id == serviceId } } == true
+    val syncs = serviceId == ServiceIds.SPOTIFY ||
+        slots[Slot.Sync]?.let { view -> (view.rows + view.addable).any { it.id == serviceId } } == true
 
     ServiceIntegrationPage(
         serviceId = serviceId,
@@ -144,6 +147,7 @@ private fun SyncSwitch(title: String, key: Preferences.Key<Boolean>) {
 
 // likes, playlists, history
 private fun syncKeysOf(serviceId: String): List<Preferences.Key<Boolean>>? = when (serviceId) {
+    ServiceIds.SPOTIFY -> listOf(SpotifySyncLikesKey, SpotifySyncPlaylistsKey, SpotifySyncHistoryKey)
     ServiceIds.APPLE_MUSIC -> listOf(AppleMusicSyncLikesKey, AppleMusicSyncPlaylistsKey, AppleMusicSyncHistoryKey)
     ServiceIds.NAVIDROME -> listOf(NavidromeSyncLikesKey, NavidromeSyncPlaylistsKey, NavidromeSyncHistoryKey)
     else -> null

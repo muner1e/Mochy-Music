@@ -39,6 +39,9 @@ import com.mochyy.mochymusic.link.remote.RemoteQueueItem
 import com.mochyy.mochymusic.link.remote.RemoteTarget
 import com.mochyy.mochymusic.extensions.toggleRepeatMode
 import com.mochyy.mochymusic.playback.queues.Queue
+import com.mochyy.mochymusic.playback.spotify.SpotifyPlaybackSnapshot
+import com.mochyy.mochymusic.playback.spotify.SpotifyRemoteEngine
+import com.mochyy.mochymusic.playback.spotify.SpotifyRemoteEntryPoint
 import com.mochyy.mochymusic.utils.AiMusicFilter
 import com.mochyy.mochymusic.utils.NotRecommended
 import com.mochyy.mochymusic.utils.reportException
@@ -156,16 +159,37 @@ class PlayerConnection(
     // the remote while it steers something, so every button below knows where it goes
     private fun steering(): RemoteControl? = remote?.takeIf { steerTarget.value != null }
 
+    // Spotify App Remote engine: controls the official Spotify app on-device for Premium audio
+    private val spotifyRemote: SpotifyRemoteEngine by lazy {
+        dagger.hilt.android.EntryPointAccessors
+            .fromApplication(context.applicationContext, SpotifyRemoteEntryPoint::class.java)
+            .spotifyRemoteEngine()
+    }
+    private val spotifyState: StateFlow<Pair<Boolean, SpotifyPlaybackSnapshot?>> =
+        combine(spotifyRemote.isActive, spotifyRemote.snapshot) { active, snap -> active to snap }
+            .stateIn(scope, SharingStarted.Eagerly, false to null)
+
+    private fun spotifyActive(): Boolean = steerTarget.value == null && spotifyRemote.isActive.value
+
+    private val castState: StateFlow<Triple<Boolean, Boolean, Boolean>> =
+        combine(
+            service.castConnectionHandler?.isCasting ?: MutableStateFlow(false),
+            service.castConnectionHandler?.castIsPlaying ?: MutableStateFlow(false),
+            service.castConnectionHandler?.castIsBuffering ?: MutableStateFlow(false),
+        ) { casting, playing, buffering -> Triple(casting, playing, buffering) }
+            .stateIn(scope, SharingStarted.Lazily, Triple(false, false, false))
+
     val isEffectivelyPlaying = combine(
         isPlaying,
-        service.castConnectionHandler?.isCasting ?: MutableStateFlow(false),
-        service.castConnectionHandler?.castIsPlaying ?: MutableStateFlow(false),
+        castState,
         steerTarget,
         steerNow,
-    ) { localPlaying, isCasting, castPlaying, target, now ->
+        spotifyState,
+    ) { localPlaying, cast, target, now, spotify ->
         when {
             target != null -> now?.playing == true
-            isCasting -> castPlaying
+            spotify.first -> spotify.second?.isPlaying == true
+            cast.first -> cast.second
             else -> localPlaying
         }
     }.stateIn(
@@ -176,37 +200,47 @@ class PlayerConnection(
 
     val effectivePlaybackState: StateFlow<Int> = combine(
         playbackState,
-        service.castConnectionHandler?.isCasting ?: MutableStateFlow(false),
-        service.castConnectionHandler?.castIsBuffering ?: MutableStateFlow(false),
+        castState,
         steerTarget,
         steerNow,
-    ) { localState, casting, castBuffering, target, now ->
+        spotifyState,
+    ) { localState, cast, target, now, spotify ->
         when {
             target != null -> when {
                 now == null -> Player.STATE_BUFFERING
                 now.song == null -> Player.STATE_IDLE
                 else -> Player.STATE_READY
             }
-            casting -> if (castBuffering) Player.STATE_BUFFERING else Player.STATE_READY
+            spotify.first -> when {
+                spotify.second == null -> Player.STATE_BUFFERING
+                spotify.second?.song == null -> Player.STATE_IDLE
+                else -> Player.STATE_READY
+            }
+            cast.first -> if (cast.third) Player.STATE_BUFFERING else Player.STATE_READY
             else -> localState
         }
     }.stateIn(scope, SharingStarted.Lazily, player.playbackState)
 
-    /** Current playback position in ms, following the cast receiver while casting. */
+    /** Current playback position in ms, following the cast receiver or Spotify App Remote while active. */
     val effectivePositionMs: Long
         get() {
             if (steerTarget.value != null) return steerNow.value?.positionAt(System.currentTimeMillis())?.coerceAtLeast(0L) ?: 0L
+            if (spotifyActive()) return spotifyRemote.snapshot.value?.positionAt(System.currentTimeMillis())?.coerceAtLeast(0L) ?: 0L
             val cast = service.castConnectionHandler
             if (cast?.isCasting?.value == true) return cast.currentPositionNow().coerceAtLeast(0L)
             return attachedPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L
         }
 
-    /** Current track duration in ms, following the cast receiver (or track metadata) while casting. */
+    /** Current track duration in ms, following the cast receiver or Spotify App Remote while active. */
     val effectiveDurationMs: Long
         get() {
             if (steerTarget.value != null) {
                 val now = steerNow.value
                 return now?.duration?.takeIf { it > 0L } ?: ((now?.song?.duration ?: 0) * 1000L).coerceAtLeast(0L)
+            }
+            if (spotifyActive()) {
+                val snap = spotifyRemote.snapshot.value
+                return snap?.durationMs?.takeIf { it > 0L } ?: ((snap?.song?.duration ?: 0) * 1000L).coerceAtLeast(0L)
             }
             val cast = service.castConnectionHandler
             if (cast?.isCasting?.value == true) {
@@ -224,6 +258,7 @@ class PlayerConnection(
     val isEffectivelyPlayingNow: Boolean
         get() {
             if (steerTarget.value != null) return steerNow.value?.playing == true
+            if (spotifyActive()) return spotifyRemote.snapshot.value?.isPlaying == true
             val cast = service.castConnectionHandler
             if (cast?.isCasting?.value == true) {
                 return cast.castIsPlaying.value && !cast.castIsBuffering.value
@@ -234,6 +269,7 @@ class PlayerConnection(
     val effectivePlaybackSpeed: Float
         get() {
             if (steerTarget.value != null) return 1f
+            if (spotifyActive()) return spotifyRemote.snapshot.value?.playbackSpeed ?: 1f
             val cast = service.castConnectionHandler
             if (cast?.isCasting?.value == true) return 1f
             return attachedPlayer?.playbackParameters?.speed ?: 1f
@@ -256,12 +292,12 @@ class PlayerConnection(
         publishMetadata()
     }
 
-    // what the player shows: the steered device's song while there is one, this phone's own otherwise
+    // what the player shows: the steered device's song, Spotify App Remote's song, or this phone's own
     private fun publishMetadata() {
         val shown = when {
-            steerTarget.value == null -> queueMetadata
-            // still asking the device, so the player keeps what it shows until it answers
-            else -> (steerNow.value ?: return).song
+            steerTarget.value != null -> (steerNow.value ?: return).song
+            spotifyActive() -> (spotifyRemote.snapshot.value ?: return).song ?: queueMetadata
+            else -> queueMetadata
         }
         mediaMetadata.value = shown?.let(SongEdits::applyTo)
     }
@@ -359,7 +395,7 @@ class PlayerConnection(
     }
 
     private fun publishQueueSnapshot() {
-        if (steerTarget.value != null) return
+        if (steerTarget.value != null || spotifyActive()) return
         val windows = queueWindows.value
         // A song change moves the index but not the list: only remap when the windows changed.
         if (windows !== snapshotWindows) {
@@ -387,6 +423,17 @@ class PlayerConnection(
                         val position = effectivePositionMs
                         val duration = effectiveDurationMs
                         moving = steerNow.value?.playing == true
+                        trySend(
+                            com.mochyy.mochymusic.ui.player.models.ProgressState(
+                                position = position,
+                                duration = duration,
+                                percentage = if (duration > 0L) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f,
+                            )
+                        )
+                    } else if (spotifyActive()) {
+                        val position = effectivePositionMs
+                        val duration = effectiveDurationMs
+                        moving = spotifyRemote.snapshot.value?.isPlaying == true
                         trySend(
                             com.mochyy.mochymusic.ui.player.models.ProgressState(
                                 position = position,
@@ -536,12 +583,64 @@ class PlayerConnection(
                 combine(steerTarget, steerNow) { target, now -> target to now }.collect { (target, now) -> followSteered(target, now) }
             }
 
+            // the player follows Spotify App Remote whenever Spotify base mode is connected and nothing else is steered
+            scope.launch {
+                spotifyState.collect { (active, snap) -> followSpotify(active, snap) }
+            }
+
             Timber.tag(TAG).d("PlayerConnection flow observer registered")
         } catch (e: Exception) {
             Timber.tag(TAG).e(e, "Failed to initialize PlayerConnection listener or state")
 
             throw e
         }
+    }
+
+    private fun followSpotify(active: Boolean, snap: SpotifyPlaybackSnapshot?) {
+        if (steerTarget.value != null) return
+        if (!active) {
+            val local = attachedPlayer
+            publishMetadata()
+            if (local != null) {
+                shuffleModeEnabled.value = local.shuffleModeEnabled
+                repeatMode.value = local.repeatMode
+            }
+            snapshotWindows = null
+            publishQueueSnapshot()
+            updateCanSkipPreviousAndNext()
+            progressNudge.tryEmit(Unit)
+            return
+        }
+        if (snap == null) return
+        publishMetadata()
+        shuffleModeEnabled.value = snap.shuffle
+        repeatMode.value = snap.repeatMode
+        canSkipPrevious.value = snap.canSkipPrev
+        canSkipNext.value = snap.canSkipNext
+        queueSnapshot.value = spotifyQueue(snap)
+        progressNudge.tryEmit(Unit)
+    }
+
+    private fun spotifyQueue(snap: SpotifyPlaybackSnapshot): com.mochyy.mochymusic.ui.player.models.QueueState {
+        val song = snap.song ?: return com.mochyy.mochymusic.ui.player.models.QueueState(title = snap.queueTitle ?: "Spotify")
+        val all = listOf(song) + snap.upNext
+        val items = all.mapIndexed { idx, item ->
+            com.mochyy.mochymusic.ui.player.models.QueueItemData(
+                uid = "spotify:$idx:${item.id}".hashCode(),
+                mediaId = item.id,
+                title = item.title,
+                artist = item.artists.joinToString { it.name },
+                artworkUri = item.thumbnailUrl?.let(android.net.Uri::parse),
+                duration = item.duration.coerceAtLeast(0) * 1000L,
+                isAutoplay = false,
+                isManual = false,
+            )
+        }
+        return com.mochyy.mochymusic.ui.player.models.QueueState(
+            items = items,
+            currentIndex = 0,
+            title = snap.queueTitle ?: "Spotify",
+        )
     }
 
     private fun followSteered(target: RemoteTarget?, now: RemoteNow?) {
@@ -608,7 +707,7 @@ class PlayerConnection(
         queueWindows.value = newPlayer.getQueueWindows()
         currentWindowIndex.value = newPlayer.getCurrentQueueIndex()
         currentMediaItemIndex.value = newPlayer.currentMediaItemIndex
-        if (steerTarget.value == null) {
+        if (steerTarget.value == null && !spotifyActive()) {
             shuffleModeEnabled.value = newPlayer.shuffleModeEnabled
             repeatMode.value = newPlayer.repeatMode
         }
@@ -620,6 +719,7 @@ class PlayerConnection(
 
     fun playQueue(queue: Queue) {
         if (remote?.takeQueue(queue) == true) return
+        if (spotifyRemote.takeQueue(queue)) return
         if (!playerReadinessFlow.value) {
             Timber.tag(TAG).w("playQueue called before player ready; delegating to service")
         }
@@ -650,6 +750,7 @@ class PlayerConnection(
 
     fun playNext(items: List<MediaItem>) {
         if (remote?.takeNext(items) == true) return
+        if (spotifyRemote.playNext(items)) return
         try {
             service.playNext(items)
         } catch (e: Exception) {
@@ -662,6 +763,7 @@ class PlayerConnection(
 
     fun addToQueue(items: List<MediaItem>) {
         if (remote?.takeQueueEnd(items) == true) return
+        if (spotifyRemote.addToQueue(items)) return
         try {
             service.addToQueue(items)
         } catch (e: Exception) {
@@ -705,6 +807,13 @@ class PlayerConnection(
     fun playQueueItem(uid: Int) {
         steering()?.let { steer ->
             steeredIndexOf(uid)?.takeIf { it != steerNow.value?.index }?.let(steer::jump)
+            return
+        }
+        if (spotifyActive()) {
+            val snap = spotifyRemote.snapshot.value ?: return
+            val all = listOfNotNull(snap.song) + snap.upNext
+            val target = all.withIndex().firstOrNull { (idx, item) -> "spotify:$idx:${item.id}".hashCode() == uid }?.value
+            if (target != null) spotifyRemote.playTrackDirect(target)
             return
         }
         if (mediaIndexOf(uid) == C.INDEX_UNSET) return
@@ -827,7 +936,23 @@ class PlayerConnection(
 
     fun toggleLike() {
         steering()?.let { likeSteered(it); return }
+        if (spotifyActive()) {
+            likeSpotify()
+            return
+        }
         toggleLikeHere()
+    }
+
+    private fun likeSpotify() {
+        val song = mediaMetadata.value ?: return
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val stored = database.getSongByIdBlocking(song.id)?.song
+            val liked = stored?.liked != true
+            database.transaction {
+                if (stored == null) insert(song) { it.toggleLike() } else update(stored.toggleLike())
+            }
+            spotifyRemote.setTrackLiked(liked)
+        }
     }
 
     fun toggleLikeHere() {
@@ -853,11 +978,19 @@ class PlayerConnection(
 
     fun toggleShuffle() {
         steering()?.let { it.shuffle(!shuffleModeEnabled.value); return }
+        if (spotifyActive()) {
+            spotifyRemote.setShuffle(!shuffleModeEnabled.value)
+            return
+        }
         player.shuffleModeEnabled = !player.shuffleModeEnabled
     }
 
     fun toggleRepeat() {
         steering()?.let { it.repeat(com.mochyy.mochymusic.link.remote.nextRepeat(repeatMode.value)); return }
+        if (spotifyActive()) {
+            spotifyRemote.setRepeat(com.mochyy.mochymusic.link.remote.nextRepeat(repeatMode.value))
+            return
+        }
         player.toggleRepeatMode()
     }
 
@@ -879,6 +1012,11 @@ class PlayerConnection(
 
     fun togglePlayPause() {
         steering()?.let { it.toggle(); return }
+        if (spotifyActive()) {
+            spotifyRemote.togglePlayPause()
+            progressNudge.tryEmit(Unit)
+            return
+        }
         togglePlayPauseHere()
     }
 
@@ -901,6 +1039,11 @@ class PlayerConnection(
 
     fun play() {
         steering()?.let { it.play(); return }
+        if (spotifyActive()) {
+            spotifyRemote.play()
+            progressNudge.tryEmit(Unit)
+            return
+        }
         playHere()
     }
 
@@ -919,6 +1062,11 @@ class PlayerConnection(
 
     fun pause() {
         steering()?.let { it.pause(); return }
+        if (spotifyActive()) {
+            spotifyRemote.pause()
+            progressNudge.tryEmit(Unit)
+            return
+        }
         pauseHere()
     }
 
@@ -942,6 +1090,11 @@ class PlayerConnection(
             progressNudge.tryEmit(Unit)
             return
         }
+        if (spotifyActive()) {
+            spotifyRemote.seekTo(position)
+            progressNudge.tryEmit(Unit)
+            return
+        }
         seekToHere(position)
     }
 
@@ -962,6 +1115,11 @@ class PlayerConnection(
 
     fun seekToNext() {
         steering()?.let { it.next(); return }
+        if (spotifyActive()) {
+            spotifyRemote.skipNext()
+            onSkipNext?.invoke()
+            return
+        }
         seekToNextHere()
     }
 
@@ -983,11 +1141,16 @@ class PlayerConnection(
     var onRestartSong: (() -> Unit)? = null
 
     // how long a swipe's skip takes to change the song; the steered device answers over the wi-fi, so there's no fade to wait for here
-    fun skipDelayMs(): Long = if (steering() != null) 0L else service.transport.skipDelayMs()
+    fun skipDelayMs(): Long = if (steering() != null || spotifyActive()) 0L else service.transport.skipDelayMs()
 
     // a swipe back: always the song before, never a restart, faded or blended like a skip
     fun skipToPreviousSong() {
         steering()?.let { it.previous(); return }
+        if (spotifyActive()) {
+            spotifyRemote.skipPrevious()
+            onSkipPrevious?.invoke()
+            return
+        }
         try {
             val castHandler = service.castConnectionHandler
             if (castHandler?.isCasting?.value == true) {
@@ -1002,6 +1165,17 @@ class PlayerConnection(
 
     fun seekToPrevious() {
         steering()?.let { it.previous(); return }
+        if (spotifyActive()) {
+            if (effectivePositionMs > 3000L) {
+                spotifyRemote.seekTo(0L)
+                progressNudge.tryEmit(Unit)
+                onRestartSong?.invoke()
+            } else {
+                spotifyRemote.skipPrevious()
+                onSkipPrevious?.invoke()
+            }
+            return
+        }
         seekToPreviousHere()
     }
 
@@ -1146,7 +1320,7 @@ class PlayerConnection(
     }
 
     override fun onShuffleModeEnabledChanged(enabled: Boolean) {
-        if (steerTarget.value == null) shuffleModeEnabled.value = enabled
+        if (steerTarget.value == null && !spotifyActive()) shuffleModeEnabled.value = enabled
         queueWindows.value = player.getQueueWindows()
         currentWindowIndex.value = player.getCurrentQueueIndex()
         publishQueueSnapshot()
@@ -1155,7 +1329,7 @@ class PlayerConnection(
     }
 
     override fun onRepeatModeChanged(mode: Int) {
-        if (steerTarget.value == null) repeatMode.value = mode
+        if (steerTarget.value == null && !spotifyActive()) repeatMode.value = mode
         updateCanSkipPreviousAndNext()
     }
 
@@ -1167,7 +1341,7 @@ class PlayerConnection(
     }
 
     private fun updateCanSkipPreviousAndNext() {
-        if (steerTarget.value != null) return
+        if (steerTarget.value != null || spotifyActive()) return
         if (!player.currentTimeline.isEmpty) {
             val window =
                 player.currentTimeline.getWindow(player.currentMediaItemIndex, Timeline.Window())
