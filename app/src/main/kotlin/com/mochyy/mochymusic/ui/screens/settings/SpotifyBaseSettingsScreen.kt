@@ -95,6 +95,8 @@ fun SpotifyBaseSettingsScreen(navController: NavController) {
     val connectionState by engine.connectionState.collectAsState()
     val snapshot by engine.snapshot.collectAsState()
     val hasAutoRefresh by engine.hasRefreshToken.collectAsState()
+    val pkceDiagnostic by engine.pkceDiagnostic.collectAsState()
+    val queueDiagnostic by engine.queueDiagnostic.collectAsState()
     val savedClientId by engine.clientId.collectAsState()
     val savedRedirectUri by engine.redirectUri.collectAsState()
     val integrationVersion by ServiceIntegrationBackend.stateVersion.collectAsState()
@@ -258,12 +260,30 @@ fun SpotifyBaseSettingsScreen(navController: NavController) {
                 text = if (hasAutoRefresh) {
                     "Sesión OAuth PKCE activa (renovación automática permanente)"
                 } else {
-                    "Toca «Autorizar y conectar» una vez para activar la renovación automática permanente"
+                    "Toca «Autorizar PKCE» una vez para activar la cola real y renovación automática"
                 },
                 fontFamily = InterFontFamily,
                 fontSize = 12.sp,
                 color = if (hasAutoRefresh) SpotifyGreen.copy(alpha = 0.85f) else Color(0xFFFFB340),
             )
+
+            pkceDiagnostic?.let { diag ->
+                Text(
+                    text = "PKCE: $diag",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    color = SubtleText,
+                )
+            }
+
+            queueDiagnostic?.let { qDiag ->
+                Text(
+                    text = "Cola Spotify: $qDiag",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    color = SubtleText,
+                )
+            }
 
             snapshot?.song?.let { current ->
                 Text(
@@ -280,7 +300,7 @@ fun SpotifyBaseSettingsScreen(navController: NavController) {
             ) {
                 Button(
                     onClick = {
-                        authorizeAndConnect(forceDialog = connectionState is SpotifyConnectionState.Error)
+                        authorizeAndConnect(forceDialog = !hasAutoRefresh || connectionState is SpotifyConnectionState.Error)
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = SpotifyGreen,
@@ -289,7 +309,11 @@ fun SpotifyBaseSettingsScreen(navController: NavController) {
                     modifier = Modifier.weight(1f),
                 ) {
                     Text(
-                        text = if (connectionState is SpotifyConnectionState.Connected) "Reconectar" else "Autorizar y conectar",
+                        text = when {
+                            !hasAutoRefresh -> "Autorizar PKCE"
+                            connectionState is SpotifyConnectionState.Connected -> "Reconectar"
+                            else -> "Autorizar y conectar"
+                        },
                         fontFamily = InterFontFamily,
                         fontWeight = FontWeight.SemiBold,
                     )

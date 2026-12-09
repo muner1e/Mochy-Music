@@ -284,6 +284,7 @@ fun OnlinePlaylistScreen(
                                     title = currentPlaylist.title,
                                     items = songs.map { it.toMediaItem() },
                                     startIndex = 0,
+                                    playlistId = currentPlaylist.id,
                                 )
                             )
                         }
@@ -294,6 +295,7 @@ fun OnlinePlaylistScreen(
                                 com.mochyy.mochymusic.playback.queues.ListQueue(
                                     title = currentPlaylist.title,
                                     items = songs.map { it.toMediaItem() },
+                                    playlistId = currentPlaylist.id,
                                     startShuffled = true,
                                 )
                             )
@@ -346,6 +348,7 @@ fun OnlinePlaylistScreen(
                                     title = currentPlaylist.title,
                                     items = filteredSongs.map { it.second.toMediaItem() },
                                     startIndex = position,
+                                    playlistId = currentPlaylist.id,
                                 )
                             )
                         }

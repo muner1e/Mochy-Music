@@ -450,7 +450,7 @@ class MainActivity : ComponentActivity() {
 
     private fun maybeHandleSpotifyPkceIntent(intent: Intent?): Boolean {
         val uri = intent?.data ?: return false
-        if (!uri.scheme.equals("mochyspotify", ignoreCase = true) || !uri.host.equals("callback", ignoreCase = true)) {
+        if (!uri.scheme.equals("mochyspotify", ignoreCase = true)) {
             return false
         }
         runCatching {
@@ -464,6 +464,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         if (maybeHandleSpotifyPkceIntent(intent)) return
         if (intent.action == com.mochyy.mochymusic.ui.screens.update.ActionOpenUpdate) {
             openUpdateRequests++

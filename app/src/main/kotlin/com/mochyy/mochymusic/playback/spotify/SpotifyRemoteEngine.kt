@@ -127,6 +127,14 @@ class SpotifyRemoteEngine @Inject constructor(
     private val _hasRefreshToken = MutableStateFlow(!oauthRefreshToken.isNullOrBlank())
     val hasRefreshToken: StateFlow<Boolean> = _hasRefreshToken.asStateFlow()
 
+    private val _pkceDiagnostic = MutableStateFlow<String?>(
+        if (!oauthRefreshToken.isNullOrBlank()) "PKCE activo ✓ (refresh_token guardado)" else null
+    )
+    val pkceDiagnostic: StateFlow<String?> = _pkceDiagnostic.asStateFlow()
+
+    private val _queueDiagnostic = MutableStateFlow<String?>(null)
+    val queueDiagnostic: StateFlow<String?> = _queueDiagnostic.asStateFlow()
+
     private val _clientId = MutableStateFlow(
         prefs.getString(KEY_CLIENT_ID, null)?.takeIf { it.isNotBlank() }
             ?: BuildConfig.SPOTIFY_CLIENT_ID
@@ -167,21 +175,22 @@ class SpotifyRemoteEngine @Inject constructor(
     @Volatile
     private var pendingSeekTargetMs: Long = -1L
 
-    // Isolated queue state owned exclusively by Mochy (never leaks into Spotify's own queue or recent plays)
-    private val queueLock = Any()
-    private var originalQueue: List<MediaMetadata> = emptyList()
-    private var activeQueue: List<MediaMetadata> = emptyList()
-    private var activeIndex: Int = -1
-    private var localShuffleEnabled: Boolean = prefs.getBoolean(KEY_SHUFFLE_ENABLED, false)
-    private var localRepeatMode: Int = Player.REPEAT_MODE_OFF
-    private var expectedTrackUri: String? = null
-    private var expectedTrackMeta: MediaMetadata? = null
-    private var expectedStartedAtMs: Long = 0L
-    private var observedExpectedTrack: Boolean = false
-    private var maxObservedPositionMs: Long = 0L
-    private var autoAdvancing: Boolean = false
-    private var activePlayNonce: Long = 0L
-    private var preResolveJob: Job? = null
+    // Spotify native queue mirror (single source of truth: Spotify owns playback, Mochy mirrors GET /me/player/queue)
+    @Volatile
+    private var preferredShuffle: Boolean = prefs.getBoolean(KEY_SHUFFLE_ENABLED, false)
+    @Volatile
+    private var liveSpotifyQueue: List<MediaMetadata> = emptyList()
+    @Volatile
+    private var liveSpotifyQueueUris: List<String> = emptyList()
+    @Volatile
+    private var activeContextUri: String? = null
+    @Volatile
+    private var lastObservedTrackUri: String? = null
+    @Volatile
+    private var lastObservedShuffle: Boolean? = null
+    @Volatile
+    private var lastObservedRepeat: Int? = null
+    private var queueFetchJob: Job? = null
 
     @Volatile
     private var cachedPhoneDeviceId: String? = null
@@ -252,11 +261,16 @@ class SpotifyRemoteEngine @Inject constructor(
             digest,
             android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP,
         )
-        prefs.edit { putString(KEY_PKCE_VERIFIER, verifier) }
+        prefs.edit {
+            putString(KEY_PKCE_VERIFIER, verifier)
+            putString(KEY_PKCE_REDIRECT_URI, redirect)
+        }
+        _pkceDiagnostic.value = "Paso 1/3: Abriendo navegador ($redirect)…"
 
         val scopes = listOf(
             "app-remote-control",
             "user-read-playback-state",
+            "user-read-currently-playing",
             "user-modify-playback-state",
             "user-library-read",
             "user-library-modify",
@@ -300,11 +314,13 @@ class SpotifyRemoteEngine @Inject constructor(
     fun handlePkceCallback(uri: android.net.Uri, hostActivity: Activity? = null) {
         val error = uri.getQueryParameter("error")
         if (!error.isNullOrBlank()) {
+            _pkceDiagnostic.value = "Spotify rechazó: $error"
             _connectionState.value = SpotifyConnectionState.Error("Autorización rechazada: $error")
             return
         }
         val code = uri.getQueryParameter("code")?.takeIf { it.isNotBlank() }
         if (code == null) {
+            _pkceDiagnostic.value = "Callback sin parámetro 'code': $uri"
             _connectionState.value = SpotifyConnectionState.Error(
                 "No se recibió código de Spotify. Verifica que mochyspotify://callback esté guardado en Spotify Developers."
             )
@@ -312,14 +328,17 @@ class SpotifyRemoteEngine @Inject constructor(
         }
         val verifier = prefs.getString(KEY_PKCE_VERIFIER, null)?.takeIf { it.isNotBlank() }
         if (verifier == null) {
-            _connectionState.value = SpotifyConnectionState.Error("Sesión PKCE caducada. Toca 'Autorizar y conectar' de nuevo.")
+            _pkceDiagnostic.value = "Falta code_verifier guardado; toca 'Autorizar PKCE' otra vez"
+            _connectionState.value = SpotifyConnectionState.Error("Sesión PKCE caducada. Toca 'Autorizar PKCE' de nuevo.")
             return
         }
 
+        _pkceDiagnostic.value = "Paso 2/3: Código recibido, canjeando token…"
         _connectionState.value = SpotifyConnectionState.Connecting
         scope.launch(Dispatchers.IO) {
             val clientIdVal = _clientId.value.trim()
-            val redirect = _redirectUri.value.trim().ifBlank { DEFAULT_REDIRECT_URI }
+            val redirect = prefs.getString(KEY_PKCE_REDIRECT_URI, null)?.takeIf { it.isNotBlank() }
+                ?: _redirectUri.value.trim().ifBlank { DEFAULT_REDIRECT_URI }
             val form = listOf(
                 "grant_type" to "authorization_code",
                 "code" to code,
@@ -329,10 +348,15 @@ class SpotifyRemoteEngine @Inject constructor(
             ).joinToString("&") { (k, v) ->
                 "${java.net.URLEncoder.encode(k, "UTF-8")}=${java.net.URLEncoder.encode(v, "UTF-8")}"
             }
-            val tokenJson = postSpotifyTokenEndpoint(form)
+            val (httpCode, responseText) = postSpotifyTokenEndpointDetailed(form)
+            val tokenJson = if (httpCode in 200..299 && responseText != null) {
+                runCatching { org.json.JSONObject(responseText) }.getOrNull()
+            } else null
             if (tokenJson == null) {
+                val snippet = responseText?.take(120)?.ifBlank { "sin respuesta" } ?: "error de red"
+                _pkceDiagnostic.value = "Error HTTP $httpCode: $snippet"
                 _connectionState.value = SpotifyConnectionState.Error(
-                    "No se pudo canjear el código PKCE con Spotify. Revisa Client ID y Redirect URI."
+                    "No se pudo canjear el código PKCE (HTTP $httpCode): $snippet"
                 )
                 return@launch
             }
@@ -340,15 +364,25 @@ class SpotifyRemoteEngine @Inject constructor(
             val refresh = tokenJson.optString("refresh_token").takeIf { it.isNotBlank() }
             val expiresIn = tokenJson.optInt("expires_in", 3600).coerceAtLeast(300)
             if (access == null) {
+                _pkceDiagnostic.value = "Spotify no devolvió access_token"
                 _connectionState.value = SpotifyConnectionState.Error("Spotify no devolvió access_token.")
                 return@launch
             }
             saveOAuthTokens(access, refresh, expiresIn)
-            prefs.edit { remove(KEY_PKCE_VERIFIER) }
+            prefs.edit {
+                remove(KEY_PKCE_VERIFIER)
+                remove(KEY_PKCE_REDIRECT_URI)
+            }
+            _pkceDiagnostic.value = if (refresh != null) {
+                "PKCE activo ✓ (refresh_token guardado)"
+            } else {
+                "Token recibido sin refresh_token"
+            }
             syncTokenToSpotifyModule(access, expiresIn)
             Timber.tag(TAG).i("Spotify PKCE authorization succeeded (refresh_token=%s); connecting App Remote", refresh != null)
             TopToaster.show("Spotify autorizado con renovación automática")
             connect(showAuthView = true, hostActivity = hostActivity)
+            refreshSpotifyQueueAsync(900L)
         }
     }
 
@@ -403,7 +437,12 @@ class SpotifyRemoteEngine @Inject constructor(
         }
     }
 
-    private fun postSpotifyTokenEndpoint(formBody: String): org.json.JSONObject? = runCatching {
+    private fun postSpotifyTokenEndpoint(formBody: String): org.json.JSONObject? {
+        val (code, text) = postSpotifyTokenEndpointDetailed(formBody)
+        return if (code in 200..299 && text != null) runCatching { org.json.JSONObject(text) }.getOrNull() else null
+    }
+
+    private fun postSpotifyTokenEndpointDetailed(formBody: String): Pair<Int, String?> = runCatching {
         val url = java.net.URL("https://accounts.spotify.com/api/token")
         val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
             requestMethod = "POST"
@@ -415,18 +454,20 @@ class SpotifyRemoteEngine @Inject constructor(
         }
         try {
             conn.outputStream.use { it.write(formBody.toByteArray(Charsets.UTF_8)) }
-            if (conn.responseCode in 200..299) {
-                val text = conn.inputStream.bufferedReader().use { it.readText() }
-                org.json.JSONObject(text)
+            val code = conn.responseCode
+            val body = if (code in 200..299) {
+                conn.inputStream.bufferedReader().use { it.readText() }
             } else {
-                val err = runCatching { conn.errorStream?.bufferedReader()?.use { it.readText() } }.getOrNull()
-                Timber.tag(TAG).w("Spotify /api/token failed HTTP %d: %s", conn.responseCode, err)
-                null
+                runCatching { conn.errorStream?.bufferedReader()?.use { it.readText() } }.getOrNull()
             }
+            if (code !in 200..299) {
+                Timber.tag(TAG).w("Spotify /api/token failed HTTP %d: %s", code, body)
+            }
+            code to body
         } finally {
             conn.disconnect()
         }
-    }.getOrNull()
+    }.getOrElse { -1 to it.message }
 
     fun isSpotifyInstalled(): Boolean = runCatching {
         SpotifyAppRemote.isSpotifyInstalled(context)
@@ -569,6 +610,7 @@ class SpotifyRemoteEngine @Inject constructor(
                         appRemote = remote
                         _connectionState.value = SpotifyConnectionState.Connected
                         subscribeToPlayerState(remote)
+                        refreshSpotifyQueueAsync(500L)
                         if (!deferred.isCompleted) deferred.complete(remote)
                     }
 
@@ -602,6 +644,8 @@ class SpotifyRemoteEngine @Inject constructor(
     fun disconnect() {
         queueJob?.cancel()
         queueJob = null
+        queueFetchJob?.cancel()
+        queueFetchJob = null
         mainHandler.post {
             runCatching { playerStateSub?.cancel() }
             playerStateSub = null
@@ -631,128 +675,32 @@ class SpotifyRemoteEngine @Inject constructor(
         val now = System.currentTimeMillis()
         val incomingPos = state.playbackPosition.coerceAtLeast(0L)
         val incomingDur = (track?.duration ?: 0L).coerceAtLeast(0L)
-
-        var triggerPlayIndex: Int? = null
-        var triggerPauseAtEnd = false
-        var triggerPreResolveIdx: Int? = null
-        var triggerPreResolveNonce: Long = 0L
-        var resolvedLocalMeta: MediaMetadata? = null
-        var snapshotShuffle = state.playbackOptions?.isShuffling == true
-        var snapshotRepeat = when (state.playbackOptions?.repeatMode) {
+        val incomingUri = track?.uri
+        val incomingShuffle = state.playbackOptions?.isShuffling == true
+        val incomingRepeat = when (state.playbackOptions?.repeatMode) {
             Repeat.ONE -> Player.REPEAT_MODE_ONE
             Repeat.ALL -> Player.REPEAT_MODE_ALL
             else -> Player.REPEAT_MODE_OFF
         }
-        var snapshotCanNext = state.playbackRestrictions?.canSkipNext ?: true
-        var snapshotCanPrev = state.playbackRestrictions?.canSkipPrev ?: true
-        var snapshotUpNext: List<MediaMetadata> = emptyList()
-        var shouldIgnoreState = false
 
-        synchronized(queueLock) {
-            val hasLocalQueue = activeQueue.isNotEmpty() && activeIndex in activeQueue.indices
-            if (hasLocalQueue) {
-                snapshotShuffle = localShuffleEnabled
-                snapshotRepeat = localRepeatMode
-                snapshotCanNext = canSkipNextLocked()
-                snapshotCanPrev = canSkipPrevLocked()
-
-                val curMeta = activeQueue[activeIndex]
-                val curUri = expectedTrackUri ?: instantSpotifyUri(curMeta)
-                resolvedLocalMeta = curMeta
-
-                if (track != null) {
-                    if (matchesSong(curMeta, curUri, track)) {
-                        observedExpectedTrack = true
-                        if (!track.uri.isNullOrBlank()) expectedTrackUri = track.uri
-                        if (incomingPos > maxObservedPositionMs) maxObservedPositionMs = incomingPos
-
-                        // Detect clean track end when Spotify pauses back at 0:00
-                        val reachedEnd = state.isPaused &&
-                            incomingDur > 5_000L &&
-                            incomingPos <= 1_500L &&
-                            maxObservedPositionMs >= incomingDur - 4_500L
-                        if (reachedEnd && !autoAdvancing) {
-                            autoAdvancing = true
-                            val nextIdx = nextIndexLocked(manual = false)
-                            if (nextIdx >= 0) {
-                                triggerPlayIndex = nextIdx
-                            } else {
-                                triggerPauseAtEnd = true
-                            }
-                        }
-                    } else if (!observedExpectedTrack && (now - expectedStartedAtMs) < SWITCH_GRACE_MS) {
-                        // Still transitioning from the previous track to our newly requested track
-                        shouldIgnoreState = true
-                    } else {
-                        // Track changed! Check whether Spotify seamlessly moved to our exact next/prev song
-                        val nextIdx = nextIndexLocked(manual = false)
-                        val nextMeta = nextIdx.takeIf { it >= 0 }?.let { activeQueue.getOrNull(it) }
-                        val nextUri = nextMeta?.let(::instantSpotifyUri)
-                        val prevIdx = prevIndexLocked()
-                        val prevMeta = prevIdx.takeIf { it >= 0 && it != activeIndex }?.let { activeQueue.getOrNull(it) }
-                        val prevUri = prevMeta?.let(::instantSpotifyUri)
-
-                        when {
-                            nextMeta != null && matchesSong(nextMeta, nextUri, track) -> {
-                                activeIndex = nextIdx
-                                expectedTrackMeta = nextMeta
-                                expectedTrackUri = track.uri ?: nextUri
-                                expectedStartedAtMs = now
-                                observedExpectedTrack = true
-                                maxObservedPositionMs = incomingPos
-                                autoAdvancing = false
-                                resolvedLocalMeta = nextMeta
-                                triggerPreResolveIdx = nextIdx
-                                triggerPreResolveNonce = activePlayNonce
-                            }
-                            prevMeta != null && matchesSong(prevMeta, prevUri, track) -> {
-                                activeIndex = prevIdx
-                                expectedTrackMeta = prevMeta
-                                expectedTrackUri = track.uri ?: prevUri
-                                expectedStartedAtMs = now
-                                observedExpectedTrack = true
-                                maxObservedPositionMs = incomingPos
-                                autoAdvancing = false
-                                resolvedLocalMeta = prevMeta
-                                triggerPreResolveIdx = prevIdx
-                                triggerPreResolveNonce = activePlayNonce
-                            }
-                            else -> {
-                                // Rogue track (recent plays / library / old manual Spotify queue / autoplay) — enforce our isolated playlist!
-                                shouldIgnoreState = true
-                                if (!autoAdvancing) {
-                                    autoAdvancing = true
-                                    if (nextIdx >= 0) {
-                                        Timber.tag(TAG).i("Enforcing isolated playlist: intercepting '%s' -> index %d", track.name, nextIdx)
-                                        triggerPlayIndex = nextIdx
-                                    } else {
-                                        Timber.tag(TAG).i("Reached end of isolated playlist; stopping external track '%s'", track.name)
-                                        triggerPauseAtEnd = true
-                                    }
-                                }
-                            }
-                        }
-                    }
+        // Mirror Spotify's real live queue cleanly whenever the track, shuffle or repeat changes
+        val trackChanged = !incomingUri.isNullOrBlank() && incomingUri != lastObservedTrackUri
+        val optionsChanged = incomingShuffle != lastObservedShuffle || incomingRepeat != lastObservedRepeat
+        if (trackChanged || optionsChanged) {
+            if (trackChanged && liveSpotifyQueueUris.isNotEmpty()) {
+                val matchedIdx = liveSpotifyQueueUris.indexOfFirst { it == incomingUri }
+                if (matchedIdx >= 0) {
+                    liveSpotifyQueueUris = liveSpotifyQueueUris.drop(matchedIdx + 1)
+                    liveSpotifyQueue = liveSpotifyQueue.drop(matchedIdx + 1)
                 }
-                snapshotUpNext = upNextPreviewLocked()
-                snapshotCanNext = canSkipNextLocked()
-                snapshotCanPrev = canSkipPrevLocked()
             }
+            lastObservedTrackUri = incomingUri
+            lastObservedShuffle = incomingShuffle
+            lastObservedRepeat = incomingRepeat
+            refreshSpotifyQueueAsync(350L)
         }
 
-        triggerPreResolveIdx?.let { preResolveUpcoming(it, triggerPreResolveNonce) }
-        triggerPlayIndex?.let {
-            playIndexInActiveQueue(it)
-            return
-        }
-        if (triggerPauseAtEnd) {
-            _snapshot.update { it?.copy(isPlaying = false, readAtMs = now) }
-            runOnRemote { it.playerApi.pause() }
-            return
-        }
-        if (shouldIgnoreState) return
-
-        val metadata = track?.let { mapTrackToMetadata(it, resolvedLocalMeta) } ?: resolvedLocalMeta
+        val metadata = track?.let { mapTrackToMetadata(it) }
 
         val effectivePos = if (now < seekLockUntilMs && pendingSeekTargetMs >= 0L) {
             if (kotlin.math.abs(incomingPos - pendingSeekTargetMs) <= 2_500L) {
@@ -767,19 +715,19 @@ class SpotifyRemoteEngine @Inject constructor(
         }
 
         _snapshot.value = SpotifyPlaybackSnapshot(
-            trackUri = track?.uri,
+            trackUri = incomingUri,
             song = metadata,
             isPlaying = !state.isPaused,
             positionMs = effectivePos,
             durationMs = incomingDur,
             playbackSpeed = state.playbackSpeed.takeIf { it > 0f } ?: 1f,
             readAtMs = now,
-            shuffle = snapshotShuffle,
-            repeatMode = snapshotRepeat,
-            canSkipNext = snapshotCanNext,
-            canSkipPrev = snapshotCanPrev,
+            shuffle = incomingShuffle,
+            repeatMode = incomingRepeat,
+            canSkipNext = state.playbackRestrictions?.canSkipNext ?: true,
+            canSkipPrev = state.playbackRestrictions?.canSkipPrev ?: true,
             queueTitle = currentQueueTitle ?: track?.album?.name ?: "Spotify",
-            upNext = snapshotUpNext,
+            upNext = liveSpotifyQueue,
         )
     }
 
@@ -817,7 +765,7 @@ class SpotifyRemoteEngine @Inject constructor(
         )
     }
 
-    // ---- Playback control (isolated Mochy queue) -----------------------------------------------
+    // ---- Playback control (Spotify native queue as single source of truth) ---------------------
 
     /**
      * Intercepts queue playback when Spotify base mode is enabled.
@@ -828,13 +776,11 @@ class SpotifyRemoteEngine @Inject constructor(
         if (queue.preloadItem?.localUri != null) return false
 
         queueJob?.cancel()
-        preResolveJob?.cancel()
         queueJob = scope.launch(Dispatchers.IO) {
             val listQueue = queue as? ListQueue
             val startShuffled = listQueue?.startShuffled == true
             val status = runCatching { queue.getInitialStatus() }.getOrNull()
 
-            // For ListQueue we keep the unshuffled items as originalQueue so toggling Shuffle OFF restores exact order
             val rawSongs = if (listQueue != null) {
                 listQueue.items.mapNotNull { it.metadata }
             } else {
@@ -862,232 +808,267 @@ class SpotifyRemoteEngine @Inject constructor(
                 extractSpotifyTrackUri(s.id)?.let { u -> cachePair(s, u) }
             }
 
-            val initialActive: List<MediaMetadata>
-            val initialIndex: Int
-            val shouldShuffle: Boolean
-            val previousShuffle = synchronized(queueLock) { localShuffleEnabled }
-            shouldShuffle = when {
+            val shouldShuffle = when {
                 listQueue?.disableShuffle == true -> false
                 startShuffled -> true
-                songs.size > 1 && previousShuffle -> true
+                songs.size > 1 && preferredShuffle -> true
                 else -> false
             }
-
-            if (shouldShuffle && songs.size > 1) {
-                val explicitTrackPick = !startShuffled && safeIdx > 0
-                if (explicitTrackPick) {
-                    // User tapped a specific song while Shuffle is ON: start with that song, shuffle all others after it
-                    val picked = songs[safeIdx]
-                    val others = songs.filterIndexed { idx, _ -> idx != safeIdx }.shuffled()
-                    initialActive = listOf(picked) + others
-                    initialIndex = 0
-                } else {
-                    // User tapped Shuffle or Play (with Shuffle persistent ON): shuffle ALL songs & pick a truly random first song
-                    initialActive = songs.shuffled()
-                    initialIndex = 0
-                }
-            } else {
-                initialActive = songs
-                initialIndex = safeIdx
+            if (startShuffled || listQueue?.disableShuffle == true) {
+                preferredShuffle = shouldShuffle
+                prefs.edit { putBoolean(KEY_SHUFFLE_ENABLED, shouldShuffle) }
             }
 
             currentQueueTitle = listQueue?.title ?: status?.title ?: "Spotify"
-            val nonce = synchronized(queueLock) {
-                originalQueue = songs
-                activeQueue = initialActive
-                activeIndex = initialIndex
-                localShuffleEnabled = shouldShuffle
-                autoAdvancing = false
-                ++activePlayNonce
+
+            val remote = connectAndAwait(showAuthView = true)
+            if (remote == null) {
+                TopToaster.error("No se pudo conectar con la app oficial de Spotify")
+                return@launch
             }
-            prefs.edit { putBoolean(KEY_SHUFFLE_ENABLED, shouldShuffle) }
 
-            playIndexInActiveQueueInternal(targetIndex = initialIndex, nonce = nonce)
+            // 1. Check if this queue belongs to a real Spotify playlist (Library synced OR Online Search playlist)
+            val remotePlaylistId = resolveRemoteSpotifyPlaylistId(listQueue?.playlistId)
 
-            // Only fetch Spotify recommendations when playing a SINGLE song (e.g. Search/Home tap).
-            // Playlists / Liked Songs / Albums (songs.size > 1) stay 100% isolated to ONLY their own tracks!
-            if (songs.size == 1) {
-                val seedUri = resolveSpotifyUri(songs.first()) ?: return@launch
-                val seedTrackId = seedUri.removePrefix("spotify:track:")
-                val recs = runCatching {
-                    ServiceIntegrationBackend.recommendations(
-                        serviceId = ServiceIds.SPOTIFY,
-                        seedTracks = listOf(seedTrackId),
-                        limit = 15,
-                    )
-                }.getOrDefault(emptyList())
-                if (recs.isNotEmpty()) {
-                    val recMetas = recs.map { rec ->
-                        val meta = integrationTrackToMetadata(rec)
-                        val recUri = rec.sourceId ?: rec.id?.let { "spotify:track:$it" }
-                        if (recUri != null) cachePair(meta, recUri)
-                        meta
-                    }
-                    val updatedUpNext = synchronized(queueLock) {
-                        if (nonce != activePlayNonce) return@launch
-                        originalQueue = originalQueue + recMetas
-                        activeQueue = activeQueue + recMetas
-                        upNextPreviewLocked()
-                    }
-                    _snapshot.update { it?.copy(upNext = updatedUpNext, canSkipNext = true) }
+            // 2. Or check if all songs belong to the same Spotify album
+            val sharedAlbumId = if (remotePlaylistId == null && songs.size > 1) {
+                val firstAlb = extractSpotifyAlbumId(pickedFirst.album?.id)
+                if (firstAlb != null && songs.take(4).all { extractSpotifyAlbumId(it.album?.id) == firstAlb }) firstAlb else null
+            } else null
+
+            withContext(Dispatchers.Main) { LinkPlayer.connection?.pauseHere() }
+
+            if (remotePlaylistId != null) {
+                val playlistUri = "spotify:playlist:$remotePlaylistId"
+                activeContextUri = playlistUri
+                val startIdx = if (shouldShuffle && safeIdx == 0 && songs.size > 1) {
+                    kotlin.random.Random.nextInt(songs.size)
+                } else {
+                    safeIdx
                 }
+                val startSong = songs[startIdx]
+                val startTrackUri = resolveSpotifyUri(startSong)
+                publishOptimisticSnapshot(startSong, startTrackUri, shouldShuffle)
+
+                awaitRemoteCall { remote.playerApi.setShuffle(shouldShuffle) }
+                val startedViaWebApi = if (startTrackUri != null) {
+                    playContextViaWebApi(playlistUri, offsetUri = startTrackUri)
+                } else {
+                    false
+                }
+                if (!startedViaWebApi) {
+                    val skipped = awaitRemoteCall { remote.playerApi.skipToIndex(playlistUri, startIdx) }
+                    if (!skipped) {
+                        awaitRemoteCall { remote.playerApi.play(playlistUri) }
+                    }
+                }
+                refreshSpotifyQueueAsync(650L)
+                return@launch
             }
+
+            if (sharedAlbumId != null) {
+                val albumUri = "spotify:album:$sharedAlbumId"
+                activeContextUri = albumUri
+                val startIdx = if (shouldShuffle && safeIdx == 0 && songs.size > 1) {
+                    kotlin.random.Random.nextInt(songs.size)
+                } else {
+                    safeIdx
+                }
+                val startSong = songs[startIdx]
+                val startTrackUri = resolveSpotifyUri(startSong)
+                publishOptimisticSnapshot(startSong, startTrackUri, shouldShuffle)
+
+                awaitRemoteCall { remote.playerApi.setShuffle(shouldShuffle) }
+                val startedViaWebApi = if (startTrackUri != null) {
+                    playContextViaWebApi(albumUri, offsetUri = startTrackUri)
+                } else {
+                    false
+                }
+                if (!startedViaWebApi) {
+                    val skipped = awaitRemoteCall { remote.playerApi.skipToIndex(albumUri, startIdx) }
+                    if (!skipped) {
+                        awaitRemoteCall { remote.playerApi.play(albumUri) }
+                    }
+                }
+                refreshSpotifyQueueAsync(650L)
+                return@launch
+            }
+
+            // 3. Liked Songs / Custom local playlists / Single track
+            activeContextUri = null
+            val orderedSongs = when {
+                songs.size == 1 -> songs
+                shouldShuffle && safeIdx == 0 -> songs.shuffled()
+                shouldShuffle && safeIdx > 0 -> listOf(songs[safeIdx]) + songs.filterIndexed { i, _ -> i != safeIdx }.shuffled()
+                else -> songs.drop(safeIdx)
+            }
+            val leadSong = orderedSongs.first()
+            val leadUri = resolveSpotifyUri(leadSong)
+            if (leadUri == null) {
+                TopToaster.error("No se encontró \"${leadSong.title}\" en Spotify")
+                return@launch
+            }
+            publishOptimisticSnapshot(leadSong, leadUri, shuffle = false)
+
+            if (orderedSongs.size > 1) {
+                val uris = ArrayList<String>(minOf(MAX_WEB_API_URIS, orderedSongs.size))
+                uris.add(leadUri)
+                for (i in 1 until orderedSongs.size) {
+                    if (uris.size >= MAX_WEB_API_URIS) break
+                    instantSpotifyUri(orderedSongs[i])?.let { uris.add(it) }
+                }
+                awaitRemoteCall { remote.playerApi.setShuffle(false) }
+                val playedViaWebApi = playUrisViaWebApi(uris)
+                if (!playedViaWebApi) {
+                    awaitRemoteCall { remote.playerApi.play(leadUri) }
+                    if (uris.size > 1 && activeOAuthToken() != null) {
+                        kotlinx.coroutines.delay(750L)
+                        cachedPhoneDeviceId = null
+                        val currentPos = _snapshot.value?.positionAt(System.currentTimeMillis())?.coerceIn(0L, 4_000L) ?: 750L
+                        playUrisViaWebApi(uris, positionMs = currentPos)
+                    }
+                }
+            } else {
+                awaitRemoteCall { remote.playerApi.play(leadUri) }
+            }
+            refreshSpotifyQueueAsync(700L)
         }
         return true
     }
 
-    private fun playIndexInActiveQueue(targetIndex: Int) {
-        queueJob?.cancel()
-        preResolveJob?.cancel()
-        val nonce = synchronized(queueLock) {
-            if (targetIndex !in activeQueue.indices) return
-            activeIndex = targetIndex
-            autoAdvancing = false
-            ++activePlayNonce
+    private fun resolveRemoteSpotifyPlaylistId(rawPlaylistId: String?): String? {
+        if (rawPlaylistId.isNullOrBlank()) return null
+        val direct = when {
+            rawPlaylistId.startsWith("svc:spotify:playlist:") -> rawPlaylistId.removePrefix("svc:spotify:playlist:")
+            rawPlaylistId.startsWith("spotify:playlist:") -> rawPlaylistId.removePrefix("spotify:playlist:")
+            else -> null
         }
-        queueJob = scope.launch(Dispatchers.IO) {
-            playIndexInActiveQueueInternal(targetIndex = targetIndex, nonce = nonce)
+        if (direct != null && direct.matches(Regex("""^[A-Za-z0-9]{22}$"""))) {
+            return direct
         }
+        return runCatching { database.getImportedPlaylist(rawPlaylistId) }.getOrNull()
+            ?.takeIf { it.source == ImportSource.SPOTIFY.key }
+            ?.remoteId
+            ?.takeIf { it.isNotBlank() && it != SpotifyModule.LikedId }
     }
 
-    private suspend fun playIndexInActiveQueueInternal(targetIndex: Int, nonce: Long) {
-        val targetSong: MediaMetadata
-        val upNext: List<MediaMetadata>
-        val shuffleOn: Boolean
-        val repeatOn: Int
-        val canNext: Boolean
-        val canPrev: Boolean
-
-        synchronized(queueLock) {
-            if (nonce != activePlayNonce || targetIndex !in activeQueue.indices) return
-            activeIndex = targetIndex
-            targetSong = activeQueue[targetIndex]
-            expectedTrackMeta = targetSong
-            expectedTrackUri = instantSpotifyUri(targetSong)
-            expectedStartedAtMs = System.currentTimeMillis()
-            observedExpectedTrack = false
-            maxObservedPositionMs = 0L
-            autoAdvancing = false
-            upNext = upNextPreviewLocked()
-            shuffleOn = localShuffleEnabled
-            repeatOn = localRepeatMode
-            canNext = canSkipNextLocked()
-            canPrev = canSkipPrevLocked()
-        }
-
-        // Publish optimistic snapshot immediately so Mochy's UI responds instantaneously
+    private fun publishOptimisticSnapshot(song: MediaMetadata, trackUri: String?, shuffle: Boolean) {
         _snapshot.value = SpotifyPlaybackSnapshot(
-            trackUri = instantSpotifyUri(targetSong),
-            song = targetSong,
+            trackUri = trackUri,
+            song = song,
             isPlaying = true,
             positionMs = 0L,
-            durationMs = (targetSong.duration.coerceAtLeast(0)) * 1000L,
+            durationMs = (song.duration.coerceAtLeast(0)) * 1000L,
             playbackSpeed = 1f,
             readAtMs = System.currentTimeMillis(),
-            shuffle = shuffleOn,
-            repeatMode = repeatOn,
-            canSkipNext = canNext,
-            canSkipPrev = canPrev,
+            shuffle = shuffle,
+            repeatMode = _snapshot.value?.repeatMode ?: Player.REPEAT_MODE_OFF,
+            canSkipNext = true,
+            canSkipPrev = true,
             queueTitle = currentQueueTitle ?: "Spotify",
-            upNext = upNext,
+            upNext = liveSpotifyQueue,
         )
-
-        val remote = connectAndAwait(showAuthView = true)
-        if (remote == null) {
-            TopToaster.error("No se pudo conectar con la app oficial de Spotify")
-            return
-        }
-
-        val targetUri = resolveSpotifyUri(targetSong)
-        if (targetUri == null) {
-            TopToaster.error("No se encontró \"${targetSong.title}\" en Spotify")
-            val fallbackNext = synchronized(queueLock) {
-                if (nonce != activePlayNonce) -1 else nextIndexLocked(manual = true)
-            }
-            if (fallbackNext >= 0 && fallbackNext != targetIndex) {
-                playIndexInActiveQueueInternal(targetIndex = fallbackNext, nonce = nonce)
-            }
-            return
-        }
-
-        val isolatedUris = synchronized(queueLock) {
-            if (nonce != activePlayNonce) return
-            expectedTrackUri = targetUri
-            expectedStartedAtMs = System.currentTimeMillis()
-            buildIsolatedUrisSliceLocked(targetIndex, targetUri)
-        }
-
-        withContext(Dispatchers.Main) { LinkPlayer.connection?.pauseHere() }
-        // Keep Spotify's own shuffle & repeat OFF so Spotify NEVER overrides Mochy's isolated playlist order
-        awaitRemoteCall { remote.playerApi.setShuffle(false) }
-        awaitRemoteCall { remote.playerApi.setRepeat(Repeat.OFF) }
-
-        // Premium isolated playback: push ONLY our exact playlist URIs slice to this phone via Web API
-        // (so even with screen locked or Bluetooth headphones, Spotify skips directly inside our playlist with 0ms flash).
-        // If Spotify was asleep on cold start, wake it immediately via App Remote and then push the full URIs batch seamlessly.
-        val playedViaWebApi = if (isolatedUris.isNotEmpty()) {
-            playUrisViaWebApi(isolatedUris)
-        } else {
-            false
-        }
-        if (!playedViaWebApi) {
-            awaitRemoteCall { remote.playerApi.play(targetUri) }
-            if (isolatedUris.size > 1 && activeOAuthToken() != null) {
-                kotlinx.coroutines.delay(750L)
-                val stillSameSong = synchronized(queueLock) { nonce == activePlayNonce }
-                if (stillSameSong) {
-                    cachedPhoneDeviceId = null
-                    val currentPos = _snapshot.value?.positionAt(System.currentTimeMillis())?.coerceIn(0L, 4_000L) ?: 750L
-                    playUrisViaWebApi(isolatedUris, positionMs = currentPos)
-                }
-            }
-        }
-
-        // Pre-resolve the next few upcoming songs in background so transitions are instant
-        preResolveUpcoming(targetIndex, nonce)
     }
 
-    private fun buildIsolatedUrisSliceLocked(startIndex: Int, startUri: String): List<String> {
-        if (activeQueue.isEmpty()) return listOf(startUri)
-        val out = ArrayList<String>(minOf(MAX_WEB_API_URIS, activeQueue.size))
-        out.add(startUri)
-        if (localRepeatMode == Player.REPEAT_MODE_ONE) {
-            return out
-        }
-        var idx = startIndex + 1
-        while (idx < activeQueue.size && out.size < MAX_WEB_API_URIS) {
-            val uri = instantSpotifyUri(activeQueue[idx])
-            if (uri != null) out.add(uri)
-            idx++
-        }
-        if (localRepeatMode == Player.REPEAT_MODE_ALL && activeQueue.size > 1) {
-            var wrapIdx = 0
-            while (wrapIdx < startIndex && out.size < MAX_WEB_API_URIS) {
-                val uri = instantSpotifyUri(activeQueue[wrapIdx])
-                if (uri != null) out.add(uri)
-                wrapIdx++
-            }
-        }
-        return out
+    /** Public trigger to refresh Spotify's real queue into Mochy's Queue sheet on demand. */
+    fun refreshQueueNow() {
+        refreshSpotifyQueueAsync(0L)
     }
 
-    private fun preResolveUpcoming(fromIndex: Int, nonce: Long) {
-        val upcoming = synchronized(queueLock) {
-            if (nonce != activePlayNonce || activeQueue.isEmpty()) return
-            (1..5).mapNotNull { offset ->
-                activeQueue.getOrNull(fromIndex + offset)
-            }
+    private fun refreshSpotifyQueueAsync(delayMs: Long = 350L) {
+        queueFetchJob?.cancel()
+        queueFetchJob = scope.launch(Dispatchers.IO) {
+            if (delayMs > 0L) kotlinx.coroutines.delay(delayMs)
+            fetchLiveSpotifyQueue(retryAuth = true)
         }
-        if (upcoming.isEmpty()) return
-        preResolveJob?.cancel()
-        preResolveJob = scope.launch(Dispatchers.IO) {
-            for (song in upcoming) {
-                if (synchronized(queueLock) { nonce != activePlayNonce }) break
-                if (instantSpotifyUri(song) == null) {
-                    resolveSpotifyUri(song)
+    }
+
+    private fun fetchLiveSpotifyQueue(retryAuth: Boolean) {
+        val token = activeOAuthToken()
+        if (token == null) {
+            _queueDiagnostic.value = "Sin token OAuth (autoriza PKCE)"
+            return
+        }
+        val result = runCatching {
+            val url = java.net.URL("https://api.spotify.com/v1/me/player/queue")
+            val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 4_000
+                readTimeout = 4_000
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Accept", "application/json")
+            }
+            try {
+                val code = conn.responseCode
+                val body = if (code in 200..299) {
+                    conn.inputStream.bufferedReader().use { it.readText() }
+                } else {
+                    runCatching { conn.errorStream?.bufferedReader()?.use { it.readText() } }.getOrNull()
                 }
+                code to body
+            } finally {
+                conn.disconnect()
             }
+        }.getOrElse { -1 to it.message }
+
+        val code = result.first
+        val body = result.second
+        if (code == 401 && retryAuth) {
+            if (activeOAuthToken(forceRefresh = true) != null) {
+                fetchLiveSpotifyQueue(retryAuth = false)
+            }
+            return
         }
+        if (code !in 200..299 || body.isNullOrBlank()) {
+            _queueDiagnostic.value = "HTTP $code al leer cola"
+            Timber.tag(TAG).w("GET /v1/me/player/queue -> HTTP %d", code)
+            return
+        }
+        val root = runCatching { org.json.JSONObject(body) }.getOrNull() ?: return
+        val queueArr = root.optJSONArray("queue") ?: return
+        val parsedMetas = ArrayList<MediaMetadata>(queueArr.length())
+        val parsedUris = ArrayList<String>(queueArr.length())
+        for (i in 0 until queueArr.length()) {
+            val obj = queueArr.optJSONObject(i) ?: continue
+            val uri = obj.optString("uri").takeIf { it.startsWith("spotify:track:") } ?: continue
+            val meta = jsonTrackToMetadata(obj) ?: continue
+            cachePair(meta, uri)
+            parsedMetas.add(meta)
+            parsedUris.add(uri)
+        }
+        liveSpotifyQueue = parsedMetas
+        liveSpotifyQueueUris = parsedUris
+        _queueDiagnostic.value = "Sincronizada (${parsedMetas.size} temas reales)"
+        _snapshot.update { it?.copy(upNext = parsedMetas) }
+    }
+
+    private fun jsonTrackToMetadata(obj: org.json.JSONObject): MediaMetadata? {
+        val id = obj.optString("id").takeIf { it.isNotBlank() } ?: return null
+        val title = obj.optString("name").takeIf { it.isNotBlank() } ?: return null
+        val artistsArr = obj.optJSONArray("artists")
+        val artists = (0 until (artistsArr?.length() ?: 0)).mapNotNull { idx ->
+            val ao = artistsArr?.optJSONObject(idx) ?: return@mapNotNull null
+            val name = ao.optString("name").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val aid = ao.optString("id").takeIf { it.isNotBlank() }?.let { "svc:spotify:artist:$it" }
+            MediaMetadata.Artist(id = aid, name = name)
+        }
+        val albObj = obj.optJSONObject("album")
+        val albName = albObj?.optString("name")?.takeIf { it.isNotBlank() }
+        val albId = albObj?.optString("id")?.takeIf { it.isNotBlank() }?.let { "svc:spotify:album:$it" }.orEmpty()
+        val imagesArr = albObj?.optJSONArray("images")
+        val cover = (0 until (imagesArr?.length() ?: 0))
+            .mapNotNull { imagesArr?.optJSONObject(it)?.optString("url")?.takeIf { u -> u.isNotBlank() } }
+            .firstOrNull()
+        val durationSec = (obj.optLong("duration_ms", 0L) / 1000L).toInt().coerceAtLeast(0)
+        return MediaMetadata(
+            id = "svc:spotify:$id",
+            title = title,
+            artists = artists,
+            duration = durationSec,
+            thumbnailUrl = cover,
+            album = albName?.let { MediaMetadata.Album(id = albId, title = it) },
+            explicit = obj.optBoolean("explicit", false),
+        )
     }
 
     private fun activeOAuthToken(forceRefresh: Boolean = false): String? {
@@ -1143,6 +1124,18 @@ class SpotifyRemoteEngine @Inject constructor(
         return chosen
     }
 
+    private fun playContextViaWebApi(contextUri: String, offsetUri: String? = null, retryAuth: Boolean = true): Boolean {
+        val token = activeOAuthToken() ?: return false
+        val deviceId = findPhoneDeviceId(token) ?: return false
+        val payload = org.json.JSONObject().put("context_uri", contextUri)
+        if (!offsetUri.isNullOrBlank()) {
+            payload.put("offset", org.json.JSONObject().put("uri", offsetUri))
+        }
+        return sendWebApiPlayPayload(token, deviceId, payload.toString(), retryAuth) {
+            playContextViaWebApi(contextUri, offsetUri, retryAuth = false)
+        }
+    }
+
     private fun playUrisViaWebApi(uris: List<String>, positionMs: Long? = null, retryAuth: Boolean = true): Boolean {
         val token = activeOAuthToken() ?: return false
         val deviceId = findPhoneDeviceId(token) ?: return false
@@ -1150,7 +1143,18 @@ class SpotifyRemoteEngine @Inject constructor(
         if (positionMs != null && positionMs > 0L) {
             payload.put("position_ms", positionMs)
         }
-        val body = payload.toString()
+        return sendWebApiPlayPayload(token, deviceId, payload.toString(), retryAuth) {
+            playUrisViaWebApi(uris, positionMs, retryAuth = false)
+        }
+    }
+
+    private fun sendWebApiPlayPayload(
+        token: String,
+        deviceId: String,
+        body: String,
+        retryAuth: Boolean,
+        onRetry: () -> Boolean,
+    ): Boolean {
         val encodedDev = java.net.URLEncoder.encode(deviceId, "UTF-8")
         val code = runCatching {
             val url = java.net.URL("https://api.spotify.com/v1/me/player/play?device_id=$encodedDev")
@@ -1170,10 +1174,10 @@ class SpotifyRemoteEngine @Inject constructor(
             }
         }.getOrDefault(-1)
 
-        Timber.tag(TAG).d("Web API play(%d uris, dev=%s) -> HTTP %d", uris.size, deviceId.take(6), code)
+        Timber.tag(TAG).d("Web API /me/player/play (dev=%s) -> HTTP %d", deviceId.take(6), code)
         if (code == 401 && retryAuth) {
             if (activeOAuthToken(forceRefresh = true) != null) {
-                return playUrisViaWebApi(uris, positionMs, retryAuth = false)
+                return onRetry()
             }
         }
         if (code == 404) {
@@ -1185,166 +1189,97 @@ class SpotifyRemoteEngine @Inject constructor(
     private fun instantSpotifyUri(song: MediaMetadata): String? =
         extractSpotifyTrackUri(song.id) ?: songIdToSpotifyUri[song.id]
 
-    private fun matchesSong(meta: MediaMetadata?, expectedUri: String?, incoming: Track): Boolean {
-        val incUri = incoming.uri
-        if (!expectedUri.isNullOrBlank() && !incUri.isNullOrBlank() && expectedUri == incUri) return true
-        val expTitle = meta?.title?.trim().orEmpty()
-        val incTitle = incoming.name?.trim().orEmpty()
-        if (expTitle.isNotBlank() && incTitle.isNotBlank() && expTitle.equals(incTitle, ignoreCase = true)) {
-            return true
-        }
-        return false
-    }
+    fun playNext(items: List<MediaItem>): Boolean = enqueueInSpotify(items, "En cola de Spotify")
 
-    private fun upNextPreviewLocked(): List<MediaMetadata> {
-        if (activeQueue.isEmpty() || activeIndex !in activeQueue.indices) return emptyList()
-        return if (activeIndex + 1 < activeQueue.size) {
-            activeQueue.subList(activeIndex + 1, minOf(activeQueue.size, activeIndex + 1 + MAX_UP_NEXT_PREVIEW)).toList()
-        } else {
-            emptyList()
-        }
-    }
+    fun addToQueue(items: List<MediaItem>): Boolean = enqueueInSpotify(items, "Añadido a la cola de Spotify")
 
-    private fun nextIndexLocked(manual: Boolean): Int {
-        if (activeQueue.isEmpty() || activeIndex !in activeQueue.indices) return -1
-        if (!manual && localRepeatMode == Player.REPEAT_MODE_ONE) return activeIndex
-        if (activeIndex + 1 < activeQueue.size) return activeIndex + 1
-        if (localRepeatMode == Player.REPEAT_MODE_ALL) return 0
-        return -1
-    }
-
-    private fun prevIndexLocked(): Int {
-        if (activeQueue.isEmpty() || activeIndex !in activeQueue.indices) return -1
-        if (activeIndex > 0) return activeIndex - 1
-        if (localRepeatMode == Player.REPEAT_MODE_ALL) return activeQueue.size - 1
-        return 0
-    }
-
-    private fun canSkipNextLocked(): Boolean {
-        if (activeQueue.isEmpty()) return true
-        return localRepeatMode == Player.REPEAT_MODE_ALL ||
-            localRepeatMode == Player.REPEAT_MODE_ONE ||
-            activeIndex + 1 < activeQueue.size
-    }
-
-    private fun canSkipPrevLocked(): Boolean = true
-
-    fun playNext(items: List<MediaItem>): Boolean = insertIntoLocalQueue(items, atNext = true, toastPrefix = "A continuación")
-
-    fun addToQueue(items: List<MediaItem>): Boolean = insertIntoLocalQueue(items, atNext = false, toastPrefix = "Añadido a la cola")
-
-    private fun insertIntoLocalQueue(items: List<MediaItem>, atNext: Boolean, toastPrefix: String): Boolean {
+    private fun enqueueInSpotify(items: List<MediaItem>, toastPrefix: String): Boolean {
         if (!_enabled.value) return false
         val songs = items.mapNotNull { it.metadata }.filter { it.localUri == null }
         if (songs.isEmpty()) return false
-        songs.forEach { s -> extractSpotifyTrackUri(s.id)?.let { cachePair(s, it) } }
-
-        val updated = synchronized(queueLock) {
-            if (activeQueue.isEmpty() || activeIndex !in activeQueue.indices) {
-                false
-            } else {
-                val mutableActive = activeQueue.toMutableList()
-                val insertAt = if (atNext) (activeIndex + 1).coerceAtMost(mutableActive.size) else mutableActive.size
-                mutableActive.addAll(insertAt, songs)
-                activeQueue = mutableActive
-                originalQueue = originalQueue + songs
-                true
+        scope.launch(Dispatchers.IO) {
+            val remote = connectAndAwait(showAuthView = false) ?: return@launch
+            var queued = 0
+            for (song in songs) {
+                val uri = resolveSpotifyUri(song) ?: continue
+                if (awaitRemoteCall { remote.playerApi.queue(uri) }) {
+                    queued++
+                }
+            }
+            if (queued > 0) {
+                val first = songs.first()
+                TopToaster.show(
+                    text = if (queued == 1) "$toastPrefix: ${first.title}" else "$toastPrefix ($queued canciones)",
+                    thumbnail = first.thumbnailUrl,
+                )
+                refreshSpotifyQueueAsync(500L)
             }
         }
-        if (!updated) {
-            // No active queue yet: start playing these items directly
-            return takeQueue(ListQueue(title = songs.first().title, items = items))
-        }
-        val newUpNext = synchronized(queueLock) { upNextPreviewLocked() }
-        val canNext = synchronized(queueLock) { canSkipNextLocked() }
-        _snapshot.update { it?.copy(upNext = newUpNext, canSkipNext = canNext) }
-        val first = songs.first()
-        TopToaster.show(
-            text = if (songs.size == 1) "$toastPrefix: ${first.title}" else "$toastPrefix (${songs.size} canciones)",
-            thumbnail = first.thumbnailUrl,
-        )
         return true
     }
 
-    /** Jumps to a track inside Mochy's isolated queue by offset from the current song (0 = current, 1 = first upNext, etc.). */
+    /** Jumps to a track in Spotify's real live queue by offset (1 = first upNext, etc.). */
     fun playAtQueueOffset(offset: Int) {
-        val targetIndex = synchronized(queueLock) {
-            val candidate = activeIndex + offset
-            if (activeQueue.isNotEmpty() && candidate in activeQueue.indices) candidate else -1
+        if (offset <= 0) return
+        if (offset == 1) {
+            skipNext()
+            return
         }
-        if (targetIndex >= 0) {
-            playIndexInActiveQueue(targetIndex)
+        val targetUri = liveSpotifyQueueUris.getOrNull(offset - 1) ?: return
+        val remainingUris = liveSpotifyQueueUris.drop(offset - 1)
+        val ctx = activeContextUri
+        queueJob?.cancel()
+        queueJob = scope.launch(Dispatchers.IO) {
+            val remote = connectAndAwait(showAuthView = false) ?: return@launch
+            val jumped = when {
+                ctx != null -> playContextViaWebApi(ctx, offsetUri = targetUri)
+                remainingUris.isNotEmpty() -> playUrisViaWebApi(remainingUris)
+                else -> false
+            }
+            if (!jumped) {
+                awaitRemoteCall { remote.playerApi.play(targetUri) }
+            }
+            refreshSpotifyQueueAsync(600L)
         }
     }
 
-    /** Removes tracks from Mochy's isolated queue by offset (offset > 0). */
+    /** Spotify's official API/SDK does not support deleting items from Spotify's native queue. */
     fun removeQueueOffsets(offsets: Collection<Int>) {
-        if (offsets.isEmpty()) return
-        val newUpNext: List<MediaMetadata>
-        val canNext: Boolean
-        synchronized(queueLock) {
-            if (activeQueue.isEmpty() || activeIndex !in activeQueue.indices) return
-            val indicesToRemove = offsets.map { activeIndex + it }
-                .filter { it > activeIndex && it in activeQueue.indices }
-                .toSet()
-            if (indicesToRemove.isEmpty()) return
-            activeQueue = activeQueue.filterIndexed { idx, _ -> idx !in indicesToRemove }
-            newUpNext = upNextPreviewLocked()
-            canNext = canSkipNextLocked()
+        if (offsets.isNotEmpty()) {
+            TopToaster.show("Spotify solo permite quitar temas de la cola desde su app oficial")
         }
-        _snapshot.update { it?.copy(upNext = newUpNext, canSkipNext = canNext) }
     }
 
-    /** Moves a queued track (offset > 1) directly to next (offset == 1). */
+    /** Queues the selected upcoming track next in Spotify's queue. */
     fun moveQueueOffsetNext(offset: Int) {
-        if (offset <= 1) return
-        val newUpNext: List<MediaMetadata>
-        synchronized(queueLock) {
-            val from = activeIndex + offset
-            if (activeQueue.isEmpty() || from !in activeQueue.indices) return
-            val mutable = activeQueue.toMutableList()
-            val item = mutable.removeAt(from)
-            mutable.add((activeIndex + 1).coerceAtMost(mutable.size), item)
-            activeQueue = mutable
-            newUpNext = upNextPreviewLocked()
+        val targetUri = liveSpotifyQueueUris.getOrNull(offset - 1) ?: return
+        val title = liveSpotifyQueue.getOrNull(offset - 1)?.title ?: "Canción"
+        scope.launch(Dispatchers.IO) {
+            val remote = connectAndAwait(showAuthView = false) ?: return@launch
+            if (awaitRemoteCall { remote.playerApi.queue(targetUri) }) {
+                TopToaster.show("A continuación en Spotify: $title")
+                refreshSpotifyQueueAsync(500L)
+            }
         }
-        _snapshot.update { it?.copy(upNext = newUpNext) }
     }
 
-    /** Reorders a track inside Mochy's isolated queue by dragging [fromOffset] right after [afterOffset]. */
+    /** Spotify's official API/SDK does not support drag-reordering Spotify's native queue. */
     fun moveQueueOffset(fromOffset: Int, afterOffset: Int) {
-        if (fromOffset <= 0 || fromOffset == afterOffset) return
-        val newUpNext: List<MediaMetadata>
-        synchronized(queueLock) {
-            val from = activeIndex + fromOffset
-            val after = activeIndex + afterOffset
-            if (activeQueue.isEmpty() || from !in activeQueue.indices || after !in activeQueue.indices) return
-            val mutable = activeQueue.toMutableList()
-            val item = mutable.removeAt(from)
-            val target = (if (from < after) after else after + 1).coerceIn(activeIndex + 1, mutable.size)
-            mutable.add(target, item)
-            activeQueue = mutable
-            newUpNext = upNextPreviewLocked()
+        if (fromOffset > 0 && fromOffset != afterOffset) {
+            TopToaster.show("Spotify solo permite reordenar la cola desde su app oficial")
         }
-        _snapshot.update { it?.copy(upNext = newUpNext) }
     }
 
     fun playTrackDirect(song: MediaMetadata) {
-        val foundIdx = synchronized(queueLock) {
-            activeQueue.indexOfFirst { it.id == song.id }
-        }
-        if (foundIdx >= 0) {
-            playIndexInActiveQueue(foundIdx)
-            return
-        }
         queueJob?.cancel()
         queueJob = scope.launch(Dispatchers.IO) {
             val remote = connectAndAwait(showAuthView = true) ?: return@launch
             val uri = resolveSpotifyUri(song) ?: return@launch
             withContext(Dispatchers.Main) {
                 LinkPlayer.connection?.pauseHere()
-                remote.playerApi.play(uri)
             }
+            awaitRemoteCall { remote.playerApi.play(uri) }
+            refreshSpotifyQueueAsync(600L)
         }
     }
 
@@ -1376,8 +1311,8 @@ class SpotifyRemoteEngine @Inject constructor(
     fun pauseAndDisconnect() {
         queueJob?.cancel()
         queueJob = null
-        preResolveJob?.cancel()
-        preResolveJob = null
+        queueFetchJob?.cancel()
+        queueFetchJob = null
         val remote = appRemote
         val shouldPause = _snapshot.value != null || remote?.isConnected == true
         if (shouldPause) {
@@ -1478,99 +1413,32 @@ class SpotifyRemoteEngine @Inject constructor(
     }
 
     fun skipNext() {
-        val nextIdx: Int
-        val hasLocalQueue: Boolean
-        synchronized(queueLock) {
-            hasLocalQueue = activeQueue.isNotEmpty() && activeIndex in activeQueue.indices
-            nextIdx = if (hasLocalQueue) nextIndexLocked(manual = true) else -1
-        }
-        if (hasLocalQueue) {
-            if (nextIdx >= 0) {
-                playIndexInActiveQueue(nextIdx)
-            } else {
-                // End of isolated playlist: pause cleanly instead of jumping into Spotify's unrelated tracks
-                pause()
-            }
-            return
-        }
         runOnRemote { it.playerApi.skipNext() }
+        refreshSpotifyQueueAsync(450L)
     }
 
     fun skipPrevious() {
-        val prevIdx: Int
-        val hasLocalQueue: Boolean
-        synchronized(queueLock) {
-            hasLocalQueue = activeQueue.isNotEmpty() && activeIndex in activeQueue.indices
-            prevIdx = if (hasLocalQueue) prevIndexLocked() else -1
-        }
-        if (hasLocalQueue && prevIdx >= 0) {
-            playIndexInActiveQueue(prevIdx)
-            return
-        }
         runOnRemote { it.playerApi.skipPrevious() }
+        refreshSpotifyQueueAsync(450L)
     }
 
     fun setShuffle(on: Boolean) {
-        val hasLocalQueue: Boolean
-        val newUpNext: List<MediaMetadata>
-        val canNext: Boolean
-        synchronized(queueLock) {
-            localShuffleEnabled = on
-            hasLocalQueue = activeQueue.isNotEmpty() && activeIndex in activeQueue.indices
-            if (hasLocalQueue && originalQueue.size > 1) {
-                val current = activeQueue[activeIndex]
-                if (on) {
-                    var removedCurrent = false
-                    val others = originalQueue.filter { song ->
-                        if (!removedCurrent && song.id == current.id) {
-                            removedCurrent = true
-                            false
-                        } else {
-                            true
-                        }
-                    }
-                    activeQueue = listOf(current) + others.shuffled()
-                    activeIndex = 0
-                } else {
-                    activeQueue = originalQueue
-                    activeIndex = originalQueue.indexOfFirst { it.id == current.id }.coerceAtLeast(0)
-                }
-            }
-            newUpNext = upNextPreviewLocked()
-            canNext = canSkipNextLocked()
-        }
-        if (hasLocalQueue) {
-            prefs.edit { putBoolean(KEY_SHUFFLE_ENABLED, on) }
-            _snapshot.update { it?.copy(shuffle = on, upNext = newUpNext, canSkipNext = canNext) }
-            // Keep Spotify's own shuffle OFF so it never double-shuffles or pulls external songs
-            runOnRemote { it.playerApi.setShuffle(false) }
-        } else {
-            prefs.edit { putBoolean(KEY_SHUFFLE_ENABLED, on) }
-            _snapshot.update { it?.copy(shuffle = on) }
-            runOnRemote { it.playerApi.setShuffle(on) }
-        }
+        preferredShuffle = on
+        prefs.edit { putBoolean(KEY_SHUFFLE_ENABLED, on) }
+        _snapshot.update { it?.copy(shuffle = on) }
+        runOnRemote { it.playerApi.setShuffle(on) }
+        refreshSpotifyQueueAsync(500L)
     }
 
     fun setRepeat(media3RepeatMode: Int) {
-        val hasLocalQueue: Boolean
-        val canNext: Boolean
-        synchronized(queueLock) {
-            localRepeatMode = media3RepeatMode
-            hasLocalQueue = activeQueue.isNotEmpty() && activeIndex in activeQueue.indices
-            canNext = canSkipNextLocked()
+        val spotifyRepeat = when (media3RepeatMode) {
+            Player.REPEAT_MODE_ONE -> Repeat.ONE
+            Player.REPEAT_MODE_ALL -> Repeat.ALL
+            else -> Repeat.OFF
         }
-        if (hasLocalQueue) {
-            _snapshot.update { it?.copy(repeatMode = media3RepeatMode, canSkipNext = canNext) }
-            runOnRemote { it.playerApi.setRepeat(Repeat.OFF) }
-        } else {
-            val spotifyRepeat = when (media3RepeatMode) {
-                Player.REPEAT_MODE_ONE -> Repeat.ONE
-                Player.REPEAT_MODE_ALL -> Repeat.ALL
-                else -> Repeat.OFF
-            }
-            _snapshot.update { it?.copy(repeatMode = media3RepeatMode) }
-            runOnRemote { it.playerApi.setRepeat(spotifyRepeat) }
-        }
+        _snapshot.update { it?.copy(repeatMode = media3RepeatMode) }
+        runOnRemote { it.playerApi.setRepeat(spotifyRepeat) }
+        refreshSpotifyQueueAsync(500L)
     }
 
     fun setTrackLiked(liked: Boolean) {
@@ -1758,11 +1626,10 @@ class SpotifyRemoteEngine @Inject constructor(
         private const val KEY_OAUTH_REFRESH_TOKEN = "oauth_refresh_token"
         private const val KEY_OAUTH_EXPIRY_MS = "oauth_expiry_ms"
         private const val KEY_PKCE_VERIFIER = "pkce_code_verifier"
+        private const val KEY_PKCE_REDIRECT_URI = "pkce_redirect_uri"
         private const val KEY_SHUFFLE_ENABLED = "shuffle_enabled"
         const val DEFAULT_REDIRECT_URI = "mochyspotify://callback"
         private const val CONNECT_TIMEOUT_MS = 20_000L
-        private const val SWITCH_GRACE_MS = 4_500L
-        private const val MAX_UP_NEXT_PREVIEW = 50
         private const val MAX_WEB_API_URIS = 80
 
         private val SPOTIFY_ALBUM_ID_REGEX = Regex(
