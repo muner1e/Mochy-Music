@@ -149,12 +149,12 @@ fun LibraryRecentlyAddedScreen(
 
     fun play(start: Song?, shuffle: Boolean) {
         if (songs.isEmpty()) return
-        val ordered = if (shuffle) songs.shuffled() else songs
         playerConnection.playQueue(
             ListQueue(
                 title = queueTitle,
-                items = ordered.map { it.toMediaItem() },
-                startIndex = start?.let { ordered.indexOf(it).coerceAtLeast(0) } ?: 0,
+                items = songs.map { it.toMediaItem() },
+                startIndex = start?.let { songs.indexOf(it).coerceAtLeast(0) } ?: 0,
+                startShuffled = shuffle,
             ),
         )
     }

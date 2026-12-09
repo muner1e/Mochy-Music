@@ -846,7 +846,7 @@ fun HomeScreen(
         if (song.id == mediaMetadataState.value?.id) {
             playerConnection.togglePlayPause()
         } else {
-            playerConnection.playQueue(YouTubeQueue.radio(song.toMediaMetadata()))
+            playerConnection.playQueue(ListQueue(title = song.title, items = listOf(song.toMediaItem())))
         }
     }
     val showSongMenu: (Song) -> Unit = { song ->
@@ -1023,7 +1023,7 @@ fun HomeScreen(
                 onClick = {
                     when (item) {
                         is SongItem -> playerConnection.playQueue(
-                            YouTubeQueue.forSong(item.endpoint, item.toMediaMetadata())
+                            ListQueue(title = item.title, items = listOf(item.toMediaItem()))
                         )
                         is AlbumItem -> navController.navigate("album/${item.id}")
                         is ArtistItem -> navController.navigate("artist/${item.id}")
@@ -1058,7 +1058,7 @@ fun HomeScreen(
                         playerConnection.togglePlayPause()
                     } else {
                         playerConnection.playQueue(
-                            YouTubeQueue.forSong(video.item.endpoint, video.item.toMediaMetadata())
+                            ListQueue(title = video.item.title, items = listOf(video.item.toMediaItem()))
                         )
                     }
                 },
@@ -1096,7 +1096,7 @@ fun HomeScreen(
             onItemClick = { item ->
                 when (item) {
                     is SongItem -> playerConnection.playQueue(
-                        YouTubeQueue.forSong(item.endpoint, item.toMediaMetadata())
+                        ListQueue(title = item.title, items = listOf(item.toMediaItem()))
                     )
                     is AlbumItem -> navController.navigate("album/${item.id}")
                     is PlaylistItem -> navController.navigate("online_playlist/${item.id}")
@@ -1115,7 +1115,7 @@ fun HomeScreen(
                     onClick = {
                         when (item) {
                             is SongItem -> playerConnection.playQueue(
-                                YouTubeQueue.forSong(item.endpoint, item.toMediaMetadata())
+                                ListQueue(title = item.title, items = listOf(item.toMediaItem()))
                             )
                             is AlbumItem -> navController.navigate("album/${item.id}")
                             is ArtistItem -> navController.navigate("artist/${item.id}")

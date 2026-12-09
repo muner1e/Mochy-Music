@@ -115,10 +115,17 @@ class SpotifyRemoteEngine @Inject constructor(
     private val _enabled = MutableStateFlow(prefs.getBoolean(KEY_ENABLED, true))
     val enabled: StateFlow<Boolean> = _enabled.asStateFlow()
 
+    private val tokenRefreshLock = Any()
+
     @Volatile
     private var oauthAccessToken: String? = prefs.getString(KEY_OAUTH_TOKEN, null)?.takeIf { it.isNotBlank() }
     @Volatile
+    private var oauthRefreshToken: String? = prefs.getString(KEY_OAUTH_REFRESH_TOKEN, null)?.takeIf { it.isNotBlank() }
+    @Volatile
     private var oauthExpiryMs: Long = prefs.getLong(KEY_OAUTH_EXPIRY_MS, 0L)
+
+    private val _hasRefreshToken = MutableStateFlow(!oauthRefreshToken.isNullOrBlank())
+    val hasRefreshToken: StateFlow<Boolean> = _hasRefreshToken.asStateFlow()
 
     private val _clientId = MutableStateFlow(
         prefs.getString(KEY_CLIENT_ID, null)?.takeIf { it.isNotBlank() }
@@ -165,7 +172,7 @@ class SpotifyRemoteEngine @Inject constructor(
     private var originalQueue: List<MediaMetadata> = emptyList()
     private var activeQueue: List<MediaMetadata> = emptyList()
     private var activeIndex: Int = -1
-    private var localShuffleEnabled: Boolean = false
+    private var localShuffleEnabled: Boolean = prefs.getBoolean(KEY_SHUFFLE_ENABLED, false)
     private var localRepeatMode: Int = Player.REPEAT_MODE_OFF
     private var expectedTrackUri: String? = null
     private var expectedTrackMeta: MediaMetadata? = null
@@ -182,11 +189,15 @@ class SpotifyRemoteEngine @Inject constructor(
     private var currentQueueTitle: String? = "Spotify"
 
     init {
-        // Restore official Spotify OAuth token into the built-in SpotifyModule if still valid
-        val savedTok = oauthAccessToken
-        if (!savedTok.isNullOrBlank() && System.currentTimeMillis() < oauthExpiryMs) {
-            scope.launch(Dispatchers.IO) {
-                syncTokenToSpotifyModule(savedTok, ((oauthExpiryMs - System.currentTimeMillis()) / 1000L).toInt().coerceAtLeast(300))
+        // Restore or auto-refresh official Spotify OAuth token into the built-in SpotifyModule
+        scope.launch(Dispatchers.IO) {
+            val validTok = ensureValidOAuthTokenBlocking()
+            if (!validTok.isNullOrBlank()) {
+                val remSec = ((oauthExpiryMs - System.currentTimeMillis()) / 1000L).toInt().coerceAtLeast(300)
+                syncTokenToSpotifyModule(validTok, remSec)
+            } else {
+                // Still register refresher on SpotifyModule once published
+                attachRefresherToSpotifyModule()
             }
         }
         // Silently re-attach to the official Spotify app on startup if Spotify base mode is enabled
@@ -198,13 +209,18 @@ class SpotifyRemoteEngine @Inject constructor(
     @Volatile
     private var autoSyncTriggered = false
 
-    private suspend fun syncTokenToSpotifyModule(token: String, expiresInSec: Int) {
-        // Wait briefly for ModuleRegistry to publish built-in SpotifyModule on cold start
+    private suspend fun attachRefresherToSpotifyModule(): SpotifyModule? {
         var mod = ServiceIntegrationBackend.module(ServiceIds.SPOTIFY) as? SpotifyModule
         if (mod == null) {
             kotlinx.coroutines.delay(1_200L)
             mod = ServiceIntegrationBackend.module(ServiceIds.SPOTIFY) as? SpotifyModule
         }
+        mod?.oauthTokenRefresher = { ensureValidOAuthTokenBlocking() }
+        return mod
+    }
+
+    private suspend fun syncTokenToSpotifyModule(token: String, expiresInSec: Int) {
+        val mod = attachRefresherToSpotifyModule()
         if (mod != null) {
             mod.setOfficialOAuthToken(token, expiresInSec)
             runCatching { mod.verifyAccount() }
@@ -215,6 +231,202 @@ class SpotifyRemoteEngine @Inject constructor(
             }
         }
     }
+
+    /** Launches official Spotify OAuth Authorization Code + PKCE in Chrome Custom Tabs so we get a permanent refresh_token. */
+    fun launchPkceAuthorization(activity: Activity, forceDialog: Boolean = false) {
+        val id = _clientId.value.trim()
+        if (id.isBlank()) {
+            _connectionState.value = SpotifyConnectionState.Error(
+                "Falta el Spotify Client ID. Configúralo en Ajustes > Spotify."
+            )
+            return
+        }
+        val redirect = _redirectUri.value.trim().ifBlank { DEFAULT_REDIRECT_URI }
+        val verifierBytes = ByteArray(64).also { java.security.SecureRandom().nextBytes(it) }
+        val verifier = android.util.Base64.encodeToString(
+            verifierBytes,
+            android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP,
+        )
+        val digest = MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
+        val challenge = android.util.Base64.encodeToString(
+            digest,
+            android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP,
+        )
+        prefs.edit { putString(KEY_PKCE_VERIFIER, verifier) }
+
+        val scopes = listOf(
+            "app-remote-control",
+            "user-read-playback-state",
+            "user-modify-playback-state",
+            "user-library-read",
+            "user-library-modify",
+            "playlist-read-private",
+            "playlist-read-collaborative",
+            "playlist-modify-public",
+            "playlist-modify-private",
+            "user-top-read",
+            "user-read-recently-played",
+            "user-read-private",
+        ).joinToString(" ")
+
+        val authUriBuilder = android.net.Uri.parse("https://accounts.spotify.com/authorize").buildUpon()
+            .appendQueryParameter("client_id", id)
+            .appendQueryParameter("response_type", "code")
+            .appendQueryParameter("redirect_uri", redirect)
+            .appendQueryParameter("code_challenge_method", "S256")
+            .appendQueryParameter("code_challenge", challenge)
+            .appendQueryParameter("scope", scopes)
+        if (forceDialog) {
+            authUriBuilder.appendQueryParameter("show_dialog", "true")
+        }
+        val authUri = authUriBuilder.build()
+
+        runCatching {
+            androidx.browser.customtabs.CustomTabsIntent.Builder()
+                .setShowTitle(true)
+                .build()
+                .launchUrl(activity, authUri)
+        }.onFailure {
+            runCatching {
+                activity.startActivity(Intent(Intent.ACTION_VIEW, authUri))
+            }.onFailure { err ->
+                Timber.tag(TAG).e(err, "Failed to open Spotify PKCE browser")
+                _connectionState.value = SpotifyConnectionState.Error("No se pudo abrir el navegador para autorizar Spotify.")
+            }
+        }
+    }
+
+    /** Exchanges the mochyspotify://callback?code=... PKCE authorization code for access_token + permanent refresh_token. */
+    fun handlePkceCallback(uri: android.net.Uri, hostActivity: Activity? = null) {
+        val error = uri.getQueryParameter("error")
+        if (!error.isNullOrBlank()) {
+            _connectionState.value = SpotifyConnectionState.Error("Autorización rechazada: $error")
+            return
+        }
+        val code = uri.getQueryParameter("code")?.takeIf { it.isNotBlank() }
+        if (code == null) {
+            _connectionState.value = SpotifyConnectionState.Error(
+                "No se recibió código de Spotify. Verifica que mochyspotify://callback esté guardado en Spotify Developers."
+            )
+            return
+        }
+        val verifier = prefs.getString(KEY_PKCE_VERIFIER, null)?.takeIf { it.isNotBlank() }
+        if (verifier == null) {
+            _connectionState.value = SpotifyConnectionState.Error("Sesión PKCE caducada. Toca 'Autorizar y conectar' de nuevo.")
+            return
+        }
+
+        _connectionState.value = SpotifyConnectionState.Connecting
+        scope.launch(Dispatchers.IO) {
+            val clientIdVal = _clientId.value.trim()
+            val redirect = _redirectUri.value.trim().ifBlank { DEFAULT_REDIRECT_URI }
+            val form = listOf(
+                "grant_type" to "authorization_code",
+                "code" to code,
+                "redirect_uri" to redirect,
+                "client_id" to clientIdVal,
+                "code_verifier" to verifier,
+            ).joinToString("&") { (k, v) ->
+                "${java.net.URLEncoder.encode(k, "UTF-8")}=${java.net.URLEncoder.encode(v, "UTF-8")}"
+            }
+            val tokenJson = postSpotifyTokenEndpoint(form)
+            if (tokenJson == null) {
+                _connectionState.value = SpotifyConnectionState.Error(
+                    "No se pudo canjear el código PKCE con Spotify. Revisa Client ID y Redirect URI."
+                )
+                return@launch
+            }
+            val access = tokenJson.optString("access_token").takeIf { it.isNotBlank() }
+            val refresh = tokenJson.optString("refresh_token").takeIf { it.isNotBlank() }
+            val expiresIn = tokenJson.optInt("expires_in", 3600).coerceAtLeast(300)
+            if (access == null) {
+                _connectionState.value = SpotifyConnectionState.Error("Spotify no devolvió access_token.")
+                return@launch
+            }
+            saveOAuthTokens(access, refresh, expiresIn)
+            prefs.edit { remove(KEY_PKCE_VERIFIER) }
+            syncTokenToSpotifyModule(access, expiresIn)
+            Timber.tag(TAG).i("Spotify PKCE authorization succeeded (refresh_token=%s); connecting App Remote", refresh != null)
+            TopToaster.show("Spotify autorizado con renovación automática")
+            connect(showAuthView = true, hostActivity = hostActivity)
+        }
+    }
+
+    private fun saveOAuthTokens(access: String, refresh: String?, expiresInSec: Int) {
+        val expiry = System.currentTimeMillis() + expiresInSec.coerceAtLeast(300) * 1000L
+        oauthAccessToken = access
+        oauthExpiryMs = expiry
+        if (!refresh.isNullOrBlank()) {
+            oauthRefreshToken = refresh
+            _hasRefreshToken.value = true
+        }
+        prefs.edit {
+            putString(KEY_OAUTH_TOKEN, access)
+            putLong(KEY_OAUTH_EXPIRY_MS, expiry)
+            if (!refresh.isNullOrBlank()) {
+                putString(KEY_OAUTH_REFRESH_TOKEN, refresh)
+            }
+        }
+    }
+
+    /** Returns a guaranteed-fresh Spotify OAuth access token, silently refreshing via PKCE refresh_token whenever near expiry. */
+    fun ensureValidOAuthTokenBlocking(forceRefresh: Boolean = false): String? {
+        val now = System.currentTimeMillis()
+        val current = oauthAccessToken
+        if (!forceRefresh && !current.isNullOrBlank() && now < oauthExpiryMs - 120_000L) {
+            return current
+        }
+        synchronized(tokenRefreshLock) {
+            val now2 = System.currentTimeMillis()
+            val current2 = oauthAccessToken
+            if (!forceRefresh && !current2.isNullOrBlank() && now2 < oauthExpiryMs - 120_000L) {
+                return current2
+            }
+            val refresh = oauthRefreshToken?.takeIf { it.isNotBlank() } ?: return current2?.takeIf { now2 < oauthExpiryMs }
+            val clientIdVal = _clientId.value.trim().takeIf { it.isNotBlank() } ?: return current2
+            val form = listOf(
+                "grant_type" to "refresh_token",
+                "refresh_token" to refresh,
+                "client_id" to clientIdVal,
+            ).joinToString("&") { (k, v) ->
+                "${java.net.URLEncoder.encode(k, "UTF-8")}=${java.net.URLEncoder.encode(v, "UTF-8")}"
+            }
+            val json = postSpotifyTokenEndpoint(form) ?: return current2?.takeIf { now2 < oauthExpiryMs }
+            val newAccess = json.optString("access_token").takeIf { it.isNotBlank() } ?: return null
+            val rotatedRefresh = json.optString("refresh_token").takeIf { it.isNotBlank() }
+            val expiresIn = json.optInt("expires_in", 3600).coerceAtLeast(300)
+            saveOAuthTokens(newAccess, rotatedRefresh, expiresIn)
+            (ServiceIntegrationBackend.module(ServiceIds.SPOTIFY) as? SpotifyModule)
+                ?.setOfficialOAuthToken(newAccess, expiresIn)
+            Timber.tag(TAG).i("Silently refreshed Spotify OAuth token via PKCE (expiresIn=%ds)", expiresIn)
+            return newAccess
+        }
+    }
+
+    private fun postSpotifyTokenEndpoint(formBody: String): org.json.JSONObject? = runCatching {
+        val url = java.net.URL("https://accounts.spotify.com/api/token")
+        val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 8_000
+            readTimeout = 8_000
+            setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            setRequestProperty("Accept", "application/json")
+            doOutput = true
+        }
+        try {
+            conn.outputStream.use { it.write(formBody.toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode in 200..299) {
+                val text = conn.inputStream.bufferedReader().use { it.readText() }
+                org.json.JSONObject(text)
+            } else {
+                val err = runCatching { conn.errorStream?.bufferedReader()?.use { it.readText() } }.getOrNull()
+                Timber.tag(TAG).w("Spotify /api/token failed HTTP %d: %s", conn.responseCode, err)
+                null
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }.getOrNull()
 
     fun isSpotifyInstalled(): Boolean = runCatching {
         SpotifyAppRemote.isSpotifyInstalled(context)
@@ -652,9 +864,28 @@ class SpotifyRemoteEngine @Inject constructor(
 
             val initialActive: List<MediaMetadata>
             val initialIndex: Int
-            if (startShuffled && songs.size > 1) {
-                initialActive = songs.shuffled()
-                initialIndex = 0
+            val shouldShuffle: Boolean
+            val previousShuffle = synchronized(queueLock) { localShuffleEnabled }
+            shouldShuffle = when {
+                listQueue?.disableShuffle == true -> false
+                startShuffled -> true
+                songs.size > 1 && previousShuffle -> true
+                else -> false
+            }
+
+            if (shouldShuffle && songs.size > 1) {
+                val explicitTrackPick = !startShuffled && safeIdx > 0
+                if (explicitTrackPick) {
+                    // User tapped a specific song while Shuffle is ON: start with that song, shuffle all others after it
+                    val picked = songs[safeIdx]
+                    val others = songs.filterIndexed { idx, _ -> idx != safeIdx }.shuffled()
+                    initialActive = listOf(picked) + others
+                    initialIndex = 0
+                } else {
+                    // User tapped Shuffle or Play (with Shuffle persistent ON): shuffle ALL songs & pick a truly random first song
+                    initialActive = songs.shuffled()
+                    initialIndex = 0
+                }
             } else {
                 initialActive = songs
                 initialIndex = safeIdx
@@ -665,11 +896,11 @@ class SpotifyRemoteEngine @Inject constructor(
                 originalQueue = songs
                 activeQueue = initialActive
                 activeIndex = initialIndex
-                localShuffleEnabled = startShuffled
-                if (listQueue?.disableShuffle == true) localShuffleEnabled = false
+                localShuffleEnabled = shouldShuffle
                 autoAdvancing = false
                 ++activePlayNonce
             }
+            prefs.edit { putBoolean(KEY_SHUFFLE_ENABLED, shouldShuffle) }
 
             playIndexInActiveQueueInternal(targetIndex = initialIndex, nonce = nonce)
 
@@ -792,8 +1023,8 @@ class SpotifyRemoteEngine @Inject constructor(
         awaitRemoteCall { remote.playerApi.setRepeat(Repeat.OFF) }
 
         // Premium isolated playback: push ONLY our exact playlist URIs slice to this phone via Web API
-        // (so even with screen locked, Spotify plays ONLY our playlist in our exact/shuffled order).
-        // If phone device isn't awake yet in Web API, fall back immediately to local App Remote play(targetUri).
+        // (so even with screen locked or Bluetooth headphones, Spotify skips directly inside our playlist with 0ms flash).
+        // If Spotify was asleep on cold start, wake it immediately via App Remote and then push the full URIs batch seamlessly.
         val playedViaWebApi = if (isolatedUris.isNotEmpty()) {
             playUrisViaWebApi(isolatedUris)
         } else {
@@ -801,6 +1032,15 @@ class SpotifyRemoteEngine @Inject constructor(
         }
         if (!playedViaWebApi) {
             awaitRemoteCall { remote.playerApi.play(targetUri) }
+            if (isolatedUris.size > 1 && activeOAuthToken() != null) {
+                kotlinx.coroutines.delay(750L)
+                val stillSameSong = synchronized(queueLock) { nonce == activePlayNonce }
+                if (stillSameSong) {
+                    cachedPhoneDeviceId = null
+                    val currentPos = _snapshot.value?.positionAt(System.currentTimeMillis())?.coerceIn(0L, 4_000L) ?: 750L
+                    playUrisViaWebApi(isolatedUris, positionMs = currentPos)
+                }
+            }
         }
 
         // Pre-resolve the next few upcoming songs in background so transitions are instant
@@ -816,15 +1056,15 @@ class SpotifyRemoteEngine @Inject constructor(
         }
         var idx = startIndex + 1
         while (idx < activeQueue.size && out.size < MAX_WEB_API_URIS) {
-            val uri = instantSpotifyUri(activeQueue[idx]) ?: break
-            out.add(uri)
+            val uri = instantSpotifyUri(activeQueue[idx])
+            if (uri != null) out.add(uri)
             idx++
         }
-        if (localRepeatMode == Player.REPEAT_MODE_ALL && idx >= activeQueue.size && activeQueue.size > 1) {
+        if (localRepeatMode == Player.REPEAT_MODE_ALL && activeQueue.size > 1) {
             var wrapIdx = 0
             while (wrapIdx < startIndex && out.size < MAX_WEB_API_URIS) {
-                val uri = instantSpotifyUri(activeQueue[wrapIdx]) ?: break
-                out.add(uri)
+                val uri = instantSpotifyUri(activeQueue[wrapIdx])
+                if (uri != null) out.add(uri)
                 wrapIdx++
             }
         }
@@ -850,9 +1090,9 @@ class SpotifyRemoteEngine @Inject constructor(
         }
     }
 
-    private fun activeOAuthToken(): String? {
-        val modToken = (ServiceIntegrationBackend.module(ServiceIds.SPOTIFY) as? SpotifyModule)?.activeBearerToken()
-        return oauthAccessToken?.takeIf { System.currentTimeMillis() < oauthExpiryMs } ?: modToken
+    private fun activeOAuthToken(forceRefresh: Boolean = false): String? {
+        ensureValidOAuthTokenBlocking(forceRefresh = forceRefresh)?.let { return it }
+        return (ServiceIntegrationBackend.module(ServiceIds.SPOTIFY) as? SpotifyModule)?.activeBearerToken()
     }
 
     private fun findPhoneDeviceId(token: String): String? {
@@ -903,12 +1143,14 @@ class SpotifyRemoteEngine @Inject constructor(
         return chosen
     }
 
-    private fun playUrisViaWebApi(uris: List<String>): Boolean {
+    private fun playUrisViaWebApi(uris: List<String>, positionMs: Long? = null, retryAuth: Boolean = true): Boolean {
         val token = activeOAuthToken() ?: return false
         val deviceId = findPhoneDeviceId(token) ?: return false
-        val body = org.json.JSONObject()
-            .put("uris", org.json.JSONArray(uris))
-            .toString()
+        val payload = org.json.JSONObject().put("uris", org.json.JSONArray(uris))
+        if (positionMs != null && positionMs > 0L) {
+            payload.put("position_ms", positionMs)
+        }
+        val body = payload.toString()
         val encodedDev = java.net.URLEncoder.encode(deviceId, "UTF-8")
         val code = runCatching {
             val url = java.net.URL("https://api.spotify.com/v1/me/player/play?device_id=$encodedDev")
@@ -929,6 +1171,11 @@ class SpotifyRemoteEngine @Inject constructor(
         }.getOrDefault(-1)
 
         Timber.tag(TAG).d("Web API play(%d uris, dev=%s) -> HTTP %d", uris.size, deviceId.take(6), code)
+        if (code == 401 && retryAuth) {
+            if (activeOAuthToken(forceRefresh = true) != null) {
+                return playUrisViaWebApi(uris, positionMs, retryAuth = false)
+            }
+        }
         if (code == 404) {
             cachedPhoneDeviceId = null
         }
@@ -1064,6 +1311,24 @@ class SpotifyRemoteEngine @Inject constructor(
         _snapshot.update { it?.copy(upNext = newUpNext) }
     }
 
+    /** Reorders a track inside Mochy's isolated queue by dragging [fromOffset] right after [afterOffset]. */
+    fun moveQueueOffset(fromOffset: Int, afterOffset: Int) {
+        if (fromOffset <= 0 || fromOffset == afterOffset) return
+        val newUpNext: List<MediaMetadata>
+        synchronized(queueLock) {
+            val from = activeIndex + fromOffset
+            val after = activeIndex + afterOffset
+            if (activeQueue.isEmpty() || from !in activeQueue.indices || after !in activeQueue.indices) return
+            val mutable = activeQueue.toMutableList()
+            val item = mutable.removeAt(from)
+            val target = (if (from < after) after else after + 1).coerceIn(activeIndex + 1, mutable.size)
+            mutable.add(target, item)
+            activeQueue = mutable
+            newUpNext = upNextPreviewLocked()
+        }
+        _snapshot.update { it?.copy(upNext = newUpNext) }
+    }
+
     fun playTrackDirect(song: MediaMetadata) {
         val foundIdx = synchronized(queueLock) {
             activeQueue.indexOfFirst { it.id == song.id }
@@ -1142,9 +1407,8 @@ class SpotifyRemoteEngine @Inject constructor(
     }
 
     private fun pauseViaWebApiAsync() {
-        val modToken = (ServiceIntegrationBackend.module(ServiceIds.SPOTIFY) as? SpotifyModule)?.activeBearerToken()
-        val token = oauthAccessToken?.takeIf { System.currentTimeMillis() < oauthExpiryMs } ?: modToken ?: return
         Thread {
+            val token = activeOAuthToken() ?: return@Thread
             runCatching {
                 val url = java.net.URL("https://api.spotify.com/v1/me/player/pause")
                 val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
@@ -1192,8 +1456,7 @@ class SpotifyRemoteEngine @Inject constructor(
 
     private fun seekViaWebApi(positionMs: Long) {
         scope.launch(Dispatchers.IO) {
-            val modToken = (ServiceIntegrationBackend.module(ServiceIds.SPOTIFY) as? SpotifyModule)?.activeBearerToken()
-            val token = oauthAccessToken?.takeIf { System.currentTimeMillis() < oauthExpiryMs } ?: modToken ?: return@launch
+            val token = activeOAuthToken() ?: return@launch
             runCatching {
                 val url = java.net.URL("https://api.spotify.com/v1/me/player/seek?position_ms=$positionMs")
                 val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
@@ -1277,10 +1540,12 @@ class SpotifyRemoteEngine @Inject constructor(
             canNext = canSkipNextLocked()
         }
         if (hasLocalQueue) {
+            prefs.edit { putBoolean(KEY_SHUFFLE_ENABLED, on) }
             _snapshot.update { it?.copy(shuffle = on, upNext = newUpNext, canSkipNext = canNext) }
             // Keep Spotify's own shuffle OFF so it never double-shuffles or pulls external songs
             runOnRemote { it.playerApi.setShuffle(false) }
         } else {
+            prefs.edit { putBoolean(KEY_SHUFFLE_ENABLED, on) }
             _snapshot.update { it?.copy(shuffle = on) }
             runOnRemote { it.playerApi.setShuffle(on) }
         }
@@ -1310,8 +1575,25 @@ class SpotifyRemoteEngine @Inject constructor(
 
     fun setTrackLiked(liked: Boolean) {
         val uri = _snapshot.value?.trackUri ?: return
-        runOnRemote { remote ->
-            if (liked) remote.userApi.addToLibrary(uri) else remote.userApi.removeFromLibrary(uri)
+        val trackId = uri.removePrefix("spotify:track:").takeIf { it.length == 22 }
+        val remote = appRemote
+        if (remote != null && remote.isConnected) {
+            mainHandler.post {
+                runCatching {
+                    val call = if (liked) remote.userApi.addToLibrary(uri) else remote.userApi.removeFromLibrary(uri)
+                    call.setErrorCallback {
+                        if (trackId != null) {
+                            scope.launch(Dispatchers.IO) {
+                                (ServiceIntegrationBackend.module(ServiceIds.SPOTIFY) as? SpotifyModule)?.setTrackLiked(trackId, liked)
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (trackId != null) {
+            scope.launch(Dispatchers.IO) {
+                (ServiceIntegrationBackend.module(ServiceIds.SPOTIFY) as? SpotifyModule)?.setTrackLiked(trackId, liked)
+            }
         }
     }
 
@@ -1380,8 +1662,7 @@ class SpotifyRemoteEngine @Inject constructor(
     }
 
     private fun searchTrackViaOfficialOAuth(song: MediaMetadata): String? {
-        val modToken = (ServiceIntegrationBackend.module(ServiceIds.SPOTIFY) as? SpotifyModule)?.activeBearerToken()
-        val token = oauthAccessToken?.takeIf { System.currentTimeMillis() < oauthExpiryMs } ?: modToken ?: return null
+        val token = activeOAuthToken() ?: return null
 
         val cleanTitle = cleanTitleForSearch(song.title)
         val leadArtist = song.artists.firstOrNull()?.name.orEmpty()
@@ -1474,12 +1755,15 @@ class SpotifyRemoteEngine @Inject constructor(
         private const val KEY_CLIENT_ID = "client_id"
         private const val KEY_REDIRECT_URI = "redirect_uri"
         private const val KEY_OAUTH_TOKEN = "oauth_access_token"
+        private const val KEY_OAUTH_REFRESH_TOKEN = "oauth_refresh_token"
         private const val KEY_OAUTH_EXPIRY_MS = "oauth_expiry_ms"
+        private const val KEY_PKCE_VERIFIER = "pkce_code_verifier"
+        private const val KEY_SHUFFLE_ENABLED = "shuffle_enabled"
         const val DEFAULT_REDIRECT_URI = "mochyspotify://callback"
         private const val CONNECT_TIMEOUT_MS = 20_000L
         private const val SWITCH_GRACE_MS = 4_500L
         private const val MAX_UP_NEXT_PREVIEW = 50
-        private const val MAX_WEB_API_URIS = 60
+        private const val MAX_WEB_API_URIS = 80
 
         private val SPOTIFY_ALBUM_ID_REGEX = Regex(
             """(?:spotify:album:|svc:spotify:album:|open\.spotify\.com/(?:intl-[a-zA-Z-]+/)?album/)([A-Za-z0-9]{22})""",

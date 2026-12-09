@@ -448,8 +448,23 @@ class MainActivity : ComponentActivity() {
         return super.dispatchTouchEvent(ev)
     }
 
+    private fun maybeHandleSpotifyPkceIntent(intent: Intent?): Boolean {
+        val uri = intent?.data ?: return false
+        if (!uri.scheme.equals("mochyspotify", ignoreCase = true) || !uri.host.equals("callback", ignoreCase = true)) {
+            return false
+        }
+        runCatching {
+            dagger.hilt.android.EntryPointAccessors
+                .fromApplication(applicationContext, com.mochyy.mochymusic.playback.spotify.SpotifyRemoteEntryPoint::class.java)
+                .spotifyRemoteEngine()
+                .handlePkceCallback(uri, hostActivity = this)
+        }
+        return true
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (maybeHandleSpotifyPkceIntent(intent)) return
         if (intent.action == com.mochyy.mochymusic.ui.screens.update.ActionOpenUpdate) {
             openUpdateRequests++
             return
@@ -466,6 +481,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen().handOffToLaunchIntro { introPlays }
         super.onCreate(savedInstanceState)
+        if (maybeHandleSpotifyPkceIntent(intent)) {
+            intent?.data = null
+        }
         // a tv that opens the phone app from an old shortcut gets the big-screen one instead
         if (savedInstanceState == null && intent?.action == Intent.ACTION_MAIN && isTelevision()) {
             startActivity(Intent(this, com.mochyy.mochymusic.ui.tv.TvActivity::class.java))

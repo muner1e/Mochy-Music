@@ -94,6 +94,7 @@ fun SpotifyBaseSettingsScreen(navController: NavController) {
     val enabled by engine.enabled.collectAsState()
     val connectionState by engine.connectionState.collectAsState()
     val snapshot by engine.snapshot.collectAsState()
+    val hasAutoRefresh by engine.hasRefreshToken.collectAsState()
     val savedClientId by engine.clientId.collectAsState()
     val savedRedirectUri by engine.redirectUri.collectAsState()
     val integrationVersion by ServiceIntegrationBackend.stateVersion.collectAsState()
@@ -118,10 +119,7 @@ fun SpotifyBaseSettingsScreen(navController: NavController) {
             engine.connect(showAuthView = true)
             return
         }
-        val intent = engine.createAuthorizationIntent(act, forceDialog = forceDialog)
-        if (intent != null) {
-            authLauncher.launch(intent)
-        }
+        engine.launchPkceAuthorization(act, forceDialog = forceDialog)
     }
 
     fun copyText(label: String, value: String) {
@@ -255,6 +253,17 @@ fun SpotifyBaseSettingsScreen(navController: NavController) {
                     color = statusColor,
                 )
             }
+
+            Text(
+                text = if (hasAutoRefresh) {
+                    "Sesión OAuth PKCE activa (renovación automática permanente)"
+                } else {
+                    "Toca «Autorizar y conectar» una vez para activar la renovación automática permanente"
+                },
+                fontFamily = InterFontFamily,
+                fontSize = 12.sp,
+                color = if (hasAutoRefresh) SpotifyGreen.copy(alpha = 0.85f) else Color(0xFFFFB340),
+            )
 
             snapshot?.song?.let { current ->
                 Text(

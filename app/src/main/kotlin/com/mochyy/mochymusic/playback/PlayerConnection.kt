@@ -869,6 +869,16 @@ class PlayerConnection(
     fun moveQueueItem(uid: Int, afterUid: Int) {
         // the steered device can't be told a new order
         if (steering() != null) return
+        if (spotifyActive()) {
+            val snap = spotifyRemote.snapshot.value ?: return
+            val all = listOfNotNull(snap.song) + snap.upNext
+            val fromIdx = all.withIndex().firstOrNull { (idx, item) -> "spotify:$idx:${item.id}".hashCode() == uid }?.index ?: return
+            val afterIdx = all.withIndex().firstOrNull { (idx, item) -> "spotify:$idx:${item.id}".hashCode() == afterUid }?.index ?: return
+            if (fromIdx > 0 && fromIdx != afterIdx) {
+                spotifyRemote.moveQueueOffset(fromIdx, afterIdx)
+            }
+            return
+        }
         val from = mediaIndexOf(uid)
         val after = mediaIndexOf(afterUid)
         if (from == C.INDEX_UNSET || after == C.INDEX_UNSET || from == after) return

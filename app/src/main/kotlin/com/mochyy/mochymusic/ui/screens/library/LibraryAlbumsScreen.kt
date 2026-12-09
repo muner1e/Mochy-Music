@@ -104,8 +104,13 @@ private fun ShelfAlbumsScreen(
     fun playAll(shuffle: Boolean) {
         val songs = albums.flatMap { it.songs }
         if (songs.isEmpty()) return
-        val ordered = if (shuffle) songs.shuffled() else songs
-        playerConnection.playQueue(ListQueue(title = shelf.label, items = ordered.map { it.toMediaItem() }))
+        playerConnection.playQueue(
+            ListQueue(
+                title = shelf.label,
+                items = songs.map { it.toMediaItem() },
+                startShuffled = shuffle,
+            )
+        )
     }
 
     LibraryGridScreen(

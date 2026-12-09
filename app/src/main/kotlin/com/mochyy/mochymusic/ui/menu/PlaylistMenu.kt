@@ -299,7 +299,9 @@ fun PlaylistMenu(
                                     playerConnection.playQueue(
                                         ListQueue(
                                             title = playlist.playlist.name,
-                                            items = songs.shuffled().map(Song::toMediaItem)
+                                            items = songs.map(Song::toMediaItem),
+                                            playlistId = if (autoPlaylist == false) playlist.id else null,
+                                            startShuffled = true,
                                         )
                                     )
                                 }

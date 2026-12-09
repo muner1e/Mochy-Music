@@ -154,7 +154,11 @@ class SpotifyModule : ServiceIntegrationModule, ModuleIdentity {
         get() = host.storage.get(KeyVerified) == "1"
         set(value) = host.storage.set(KeyVerified, if (value) "1" else null)
 
-    /** Injects the official Spotify OAuth access token obtained from Spotify Auth SDK so one login powers everything. */
+    /** Optional callback registered by SpotifyRemoteEngine to silently refresh PKCE OAuth tokens when expired. */
+    @Volatile
+    var oauthTokenRefresher: (() -> String?)? = null
+
+    /** Injects the official Spotify OAuth access token obtained from Spotify Auth SDK / PKCE so one login powers everything. */
     fun setOfficialOAuthToken(token: String, expiresInSec: Int = 3600) {
         val cleaned = token.trim()
         if (cleaned.length < 20) return
@@ -564,6 +568,66 @@ class SpotifyModule : ServiceIntegrationModule, ModuleIdentity {
             album = albumItem,
             songs = tracks,
         )
+    }
+
+    /** Fetches a public or user Spotify playlist (metadata + tracks) for OnlinePlaylistScreen. */
+    suspend fun fetchPlaylistPage(rawPlaylistId: String): com.mochyy.mochymusic.module.catalog.PlaylistPage? {
+        val playlistId = extractPlaylistId(rawPlaylistId) ?: return null
+        ensureToken() ?: return null
+        val market = candidateMarkets().firstOrNull() ?: "US"
+        val plObj = webApiGetJson("$ApiBase/playlists/$playlistId?market=$market")
+            ?: webApiGetJson("$ApiBase/playlists/$playlistId")
+            ?: return null
+        val title = plObj.str("name") ?: return null
+        val cover = largestImage(plObj["images"] as? JsonArray)
+        val owner = plObj.obj("owner")
+        val ownerName = owner?.str("display_name")?.takeIf { it.isNotBlank() } ?: owner?.str("id")
+        val tracksBlock = plObj.obj("tracks") ?: plObj.obj("items")
+        val total = tracksBlock?.num("total")?.toInt()
+        val songs = mutableListOf<com.mochyy.mochymusic.module.catalog.SongItem>()
+
+        fun parseEntries(arr: JsonArray?) {
+            arr.orEmpty().forEach { elem ->
+                val entry = elem as? JsonObject ?: return@forEach
+                val t = entry.obj("track") ?: entry.obj("item") ?: entry
+                webApiTrackToSongItem(t, fallbackCover = cover)?.let { songs += it }
+            }
+        }
+
+        parseEntries(tracksBlock?.get("items") as? JsonArray)
+        var next = tracksBlock?.str("next")?.takeIf { it.startsWith(ApiBase) }
+        var pages = 0
+        while (next != null && pages++ < 15) {
+            val pObj = webApiGetJson(next) ?: break
+            parseEntries(pObj["items"] as? JsonArray)
+            next = pObj.str("next")?.takeIf { it.startsWith(ApiBase) }
+        }
+
+        val item = com.mochyy.mochymusic.module.catalog.PlaylistItem(
+            id = "svc:spotify:playlist:$playlistId",
+            title = title,
+            author = ownerName?.let {
+                com.mochyy.mochymusic.module.catalog.CatalogArtistRef(name = it, id = null)
+            },
+            songCountText = (total ?: songs.size).let { "$it canciones" },
+            thumbnail = cover,
+            externalShareUrl = plObj.obj("external_urls")?.str("spotify") ?: shareUrlFor("playlist", playlistId),
+        )
+        return com.mochyy.mochymusic.module.catalog.PlaylistPage(
+            playlist = item,
+            songs = songs,
+        )
+    }
+
+    private fun extractPlaylistId(raw: String): String? {
+        val trimmed = raw.trim()
+        val clean = when {
+            trimmed.startsWith("svc:spotify:playlist:") -> trimmed.removePrefix("svc:spotify:playlist:")
+            trimmed.startsWith("spotify:playlist:") -> trimmed.removePrefix("spotify:playlist:")
+            trimmed.contains("/playlist/") -> trimmed.substringAfter("/playlist/").substringBefore("?").substringBefore("/")
+            else -> trimmed
+        }
+        return clean.takeIf { it.matches(Regex("""^[A-Za-z0-9]{22}$""")) }
     }
 
     private fun webApiTrackToSongItem(
@@ -1656,11 +1720,20 @@ class SpotifyModule : ServiceIntegrationModule, ModuleIdentity {
     }
 
     private fun ensureToken(): String? {
+        val expiryMs = host.storage.get(KeyOAuthExpiryMs)?.toLongOrNull() ?: 0L
+        if (expiryMs > 0L && System.currentTimeMillis() >= expiryMs - 120_000L) {
+            val refreshed = runCatching { oauthTokenRefresher?.invoke() }.getOrNull()
+            if (!refreshed.isNullOrBlank()) return refreshed
+        }
         accessToken?.let { return it }
+        val refreshed = runCatching { oauthTokenRefresher?.invoke() }.getOrNull()
+        if (!refreshed.isNullOrBlank()) return refreshed
         return if (refreshAccessTokenFromCookie()) accessToken else null
     }
 
     private fun refreshAccessTokenFromCookie(): Boolean {
+        val pkceRefreshed = runCatching { oauthTokenRefresher?.invoke() }.getOrNull()
+        if (!pkceRefreshed.isNullOrBlank()) return true
         val cookie = spDc ?: return false
         val headers = mapOf(
             "Cookie" to "sp_dc=$cookie",

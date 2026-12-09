@@ -34,10 +34,9 @@ private fun CoroutineScope.playGathered(player: PlayerConnection?, title: String
     if (player == null) return
     launch {
         val items = withContext(Dispatchers.IO) {
-            val songs = gather().distinctBy { it.id }
-            (if (shuffle) songs.shuffled() else songs).map { it.toMediaItem() }
+            gather().distinctBy { it.id }.map { it.toMediaItem() }
         }
-        if (items.isNotEmpty()) player.playQueue(ListQueue(title = title, items = items))
+        if (items.isNotEmpty()) player.playQueue(ListQueue(title = title, items = items, startShuffled = shuffle))
     }
 }
 

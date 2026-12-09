@@ -469,12 +469,16 @@ fun OnlineSearchResult(
                                     circle = false,
                                     shareUrl = playlist.shareUrl,
                                     onClick = {
-                                        playlist.shareUrl?.let { url ->
-                                            if (ServiceLinkResolver.copyToClipboard(recentContext, playlist.name, url)) {
-                                                TopToaster.show(
-                                                    recentContext.getString(R.string.song_share_service_link_copied, activeServiceName),
-                                                    thumbnail = playlist.artworkUrl,
-                                                )
+                                        if (viewModel.activeServiceId == com.mochyy.mochymusic.module.ServiceIds.SPOTIFY && playlist.id.isNotBlank()) {
+                                            navController.navigate("online_playlist/svc:spotify:playlist:${playlist.id}")
+                                        } else {
+                                            playlist.shareUrl?.let { url ->
+                                                if (ServiceLinkResolver.copyToClipboard(recentContext, playlist.name, url)) {
+                                                    TopToaster.show(
+                                                        recentContext.getString(R.string.song_share_service_link_copied, activeServiceName),
+                                                        thumbnail = playlist.artworkUrl,
+                                                    )
+                                                }
                                             }
                                         }
                                     },

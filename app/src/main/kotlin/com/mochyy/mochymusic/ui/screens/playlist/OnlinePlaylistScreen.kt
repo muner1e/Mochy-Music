@@ -278,26 +278,26 @@ fun OnlinePlaylistScreen(
                     onPlayClick = {
                         if (isThisQueue) {
                             playerConnection.togglePlayPause()
-                        } else {
+                        } else if (songs.isNotEmpty()) {
                             playerConnection.playQueue(
-                                YouTubePlaylistQueue(
-                                    playlistId = currentPlaylist.id,
-                                    playlistTitle = currentPlaylist.title,
-                                    initialSongs = songs,
-                                    initialContinuation = viewModel.continuation
+                                com.mochyy.mochymusic.playback.queues.ListQueue(
+                                    title = currentPlaylist.title,
+                                    items = songs.map { it.toMediaItem() },
+                                    startIndex = 0,
                                 )
                             )
                         }
                     },
                     onShuffleClick = {
-                        playerConnection.playQueue(
-                            YouTubePlaylistQueue(
-                                playlistId = currentPlaylist.id,
-                                playlistTitle = currentPlaylist.title,
-                                initialSongs = songs.shuffled(),
-                                initialContinuation = viewModel.continuation
+                        if (songs.isNotEmpty()) {
+                            playerConnection.playQueue(
+                                com.mochyy.mochymusic.playback.queues.ListQueue(
+                                    title = currentPlaylist.title,
+                                    items = songs.map { it.toMediaItem() },
+                                    startShuffled = true,
+                                )
                             )
-                        )
+                        }
                     },
                     isSaved = if (isEditableRemote) null else dbPlaylist?.playlist?.bookmarkedAt != null,
                     onSaveClick = {
@@ -342,12 +342,10 @@ fun OnlinePlaylistScreen(
                             playerConnection.togglePlayPause()
                         } else {
                             playerConnection.playQueue(
-                                YouTubePlaylistQueue(
-                                    playlistId = currentPlaylist.id,
-                                    playlistTitle = currentPlaylist.title,
-                                    initialSongs = filteredSongs.map { it.second },
-                                    initialContinuation = viewModel.continuation,
-                                    startIndex = position
+                                com.mochyy.mochymusic.playback.queues.ListQueue(
+                                    title = currentPlaylist.title,
+                                    items = filteredSongs.map { it.second.toMediaItem() },
+                                    startIndex = position,
                                 )
                             )
                         }
@@ -435,7 +433,10 @@ fun OnlinePlaylistScreen(
                                                 is AlbumItem -> navController.navigate("album/${item.browseId}")
                                                 is ArtistItem -> navController.navigate("artist/${item.id}")
                                                 is SongItem -> playerConnection.playQueue(
-                                                    YouTubeQueue(WatchEndpoint(videoId = item.id))
+                                                    com.mochyy.mochymusic.playback.queues.ListQueue(
+                                                        title = item.title,
+                                                        items = listOf(item.toMediaItem()),
+                                                    )
                                                 )
                                             }
                                         },

@@ -303,7 +303,7 @@ fun ArtistScreen(
             playerConnection.togglePlayPause()
         } else {
             playerConnection.playQueue(
-                YouTubeQueue(song.endpoint ?: WatchEndpoint(videoId = song.id), song.toMediaMetadata())
+                ListQueue(title = song.title, items = listOf(song.toMediaItem()))
             )
         }
     }

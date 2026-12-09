@@ -156,7 +156,7 @@ internal fun openLibraryItem(
             if (file != null) {
                 playerConnection?.playQueue(ListQueue(title = file.title, items = listOf(file.toMediaItem())))
             } else {
-                playerConnection?.playQueue(YouTubeQueue.radio(item.toMediaMetadata()))
+                playerConnection?.playQueue(ListQueue(title = item.title, items = listOf(item.toMediaItem())))
             }
         }
         is AlbumItem -> navController.navigate("album/${item.browseId}")

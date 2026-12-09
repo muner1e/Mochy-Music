@@ -68,6 +68,19 @@ class OnlinePlaylistViewModel @Inject constructor(
             continuation = null
             proactiveLoadJob?.cancel()
 
+            // Try built-in SpotifyModule first for any Spotify playlist ID (svc:spotify:playlist:<id> or raw 22-char ID)
+            val spotifyMod = com.mochyy.mochymusic.backend.ServiceIntegrationBackend
+                .module(com.mochyy.mochymusic.module.ServiceIds.SPOTIFY) as? com.mochyy.mochymusic.module.spotify.SpotifyModule
+            val spotifyPage = runCatching { spotifyMod?.fetchPlaylistPage(playlistId) }.getOrNull()
+            if (spotifyPage != null) {
+                playlist.value = spotifyPage.playlist
+                playlistSongs.value = spotifyPage.songs
+                relatedItems.value = emptyList()
+                continuation = null
+                _isLoading.value = false
+                return@launch
+            }
+
             CatalogBackend.playlist(playlistId)
                 .onSuccess { playlistPage ->
                     playlist.value = playlistPage.playlist

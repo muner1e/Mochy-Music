@@ -197,13 +197,13 @@ fun AlbumScreen(
 
     fun play(startIndex: Int = 0, shuffled: Boolean = false) {
         val current = album ?: return
-        playerConnection.service.getAutomix(playlistId)
         playerConnection.playQueue(
-            if (shuffled) {
-                LocalAlbumRadio(current.copy(songs = current.songs.shuffled()))
-            } else {
-                LocalAlbumRadio(current, startIndex = startIndex)
-            }
+            com.mochyy.mochymusic.playback.queues.ListQueue(
+                title = current.album.title,
+                items = current.songs.map { it.toMediaItem() },
+                startIndex = startIndex,
+                startShuffled = shuffled,
+            )
         )
     }
 
