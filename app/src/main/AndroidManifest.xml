@@ -138,15 +138,6 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
             </intent-filter>
-            <!-- Spotify OAuth PKCE callback (mochyspotify://callback) -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data
-                    android:scheme="${redirectSchemeName}"
-                    android:host="${redirectHostName}" />
-            </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <action android:name="android.intent.action.MUSIC_PLAYER" />
@@ -1058,6 +1049,25 @@
             android:authorities="${applicationId}.com.dpi.DensityScaler"
             android:enabled="true"
             android:exported="false" />
+
+        <!-- Spotify OAuth PKCE callback: dedicated translucent Activity so the browser always delivers mochyspotify://callback?code=... -->
+        <activity
+            android:name=".playback.spotify.SpotifyPkceCallbackActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+
+                <data android:scheme="${redirectSchemeName}" />
+            </intent-filter>
+        </activity>
 
         <!-- Discord's login page sends the browser back here once the user says yes -->
         <activity

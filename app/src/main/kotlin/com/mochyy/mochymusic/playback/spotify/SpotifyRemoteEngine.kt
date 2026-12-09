@@ -296,15 +296,19 @@ class SpotifyRemoteEngine @Inject constructor(
         val authUri = authUriBuilder.build()
 
         runCatching {
-            androidx.browser.customtabs.CustomTabsIntent.Builder()
-                .setShowTitle(true)
-                .build()
-                .launchUrl(activity, authUri)
+            val viewIntent = Intent(Intent.ACTION_VIEW, authUri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            activity.startActivity(viewIntent)
         }.onFailure {
             runCatching {
-                activity.startActivity(Intent(Intent.ACTION_VIEW, authUri))
+                androidx.browser.customtabs.CustomTabsIntent.Builder()
+                    .setShowTitle(true)
+                    .build()
+                    .launchUrl(activity, authUri)
             }.onFailure { err ->
                 Timber.tag(TAG).e(err, "Failed to open Spotify PKCE browser")
+                _pkceDiagnostic.value = "No se pudo abrir el navegador: ${err.message}"
                 _connectionState.value = SpotifyConnectionState.Error("No se pudo abrir el navegador para autorizar Spotify.")
             }
         }
